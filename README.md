@@ -34,6 +34,35 @@ The project contains the Scala and sbt setup and a local Spark startup check in 
 - **Apache Spark 4.2.0**, built for Scala 2.13, with `SPARK_HOME` set to its installation directory
 - Network access for the first dependency download
 
+### Local Kafka (Docker)
+
+Install Docker Desktop with Docker Compose and ensure the Docker engine is running. The Compose setup uses the official Apache Kafka image in single-broker KRaft mode. Scala applications on Windows connect to `localhost:9092`; containers use `kafka:29092`. Kafka data is kept in the named `kafka_data` volume. This configuration is for local development.
+
+From the project root in PowerShell, start Kafka and create the `retail-transactions` topic (one partition, replication factor 1):
+
+```powershell
+docker compose up -d
+```
+
+The topic initialization service uses `--if-not-exists`, so the topic can already exist without causing a startup failure. Check container health and list topics with:
+
+```powershell
+docker compose ps
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+```
+
+To display messages already in the topic, run the console consumer and stop it with `Ctrl+C`:
+
+```powershell
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic retail-transactions --from-beginning
+```
+
+Stop Kafka while retaining its data volume with:
+
+```powershell
+docker compose down
+```
+
 ### Build and Run on Windows
 
 Open PowerShell in the project root and run:
