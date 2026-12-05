@@ -5,5 +5,7 @@ lazy val root = (project in file("."))
   .settings(
     name := "ecommerce-sales-analysis",
     libraryDependencies += "org.apache.spark" %% "spark-sql" % "4.2.0",
-    libraryDependencies += "org.apache.poi" % "poi-ooxml" % "6.0.0"
+    libraryDependencies += "org.apache.poi" % "poi-ooxml" % "6.0.0",
+    libraryDependencies += "org.apache.kafka" % "kafka-clients" % "4.4.0",
+    libraryDependencies += "com.fasterxml.jackson.core" % "jackson-databind" % "2.23.0"
   )
