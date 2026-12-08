@@ -1,7 +1,7 @@
 import java.nio.file.Files
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, from_json}
+import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, upper}
 import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType}
 
 object RetailStreaming {
@@ -18,7 +18,7 @@ object RetailStreaming {
 
   def main(args: Array[String]): Unit = {
     val spark = SparkSession.builder()
-      .appName("Retail Kafka JSON Parsing Test")
+      .appName("Retail Kafka Data Cleaning Test")
       .master("local[2]")
       .getOrCreate()
 
@@ -32,11 +32,12 @@ object RetailStreaming {
         .selectExpr("CAST(value AS STRING) AS json")
 
       val transactions = parseTransactions(jsonMessages)
-      transactions.printSchema()
+      val cleanSales = cleanTransactions(transactions)
+      cleanSales.printSchema()
 
       // Replay from the earliest offsets with a fresh checkpoint for this test.
-      val checkpoint = Files.createTempDirectory("retail-kafka-json-parsing-")
-      val query = transactions.writeStream
+      val checkpoint = Files.createTempDirectory("retail-kafka-data-cleaning-")
+      val query = cleanSales.writeStream
         .format("console")
         .outputMode("append")
         .option("numRows", "100")
@@ -51,8 +52,39 @@ object RetailStreaming {
   }
 
   def parseTransactions(jsonMessages: DataFrame): DataFrame = {
+    val json = col("json")
+    val schemaWithCorruptRecord = transactionSchema.add("_corrupt_record", StringType)
+    val jsonOptions = Map(
+      "mode" -> "PERMISSIVE",
+      "columnNameOfCorruptRecord" -> "_corrupt_record",
+      "allowSingleQuotes" -> "false",
+      "allowNonNumericNumbers" -> "false"
+    )
     jsonMessages
-      .select(from_json(col("json"), transactionSchema, Map("mode" -> "PERMISSIVE")).as("transaction"))
+      // Spark can parse a valid prefix. Check that the entire message is one JSON object.
+      .filter(json.rlike("""^\s*\{""") &&
+        json_array_length(concat(lit("["), json, lit("]"))) === 1 &&
+        json_array_length(concat(lit("["), json, lit(",null]"))) === 2)
+      .select(from_json(json, schemaWithCorruptRecord, jsonOptions).as("transaction"))
+      .filter(col("transaction").isNotNull && col("transaction._corrupt_record").isNull)
       .select("transaction.*")
+      .drop("_corrupt_record")
+  }
+
+  def cleanTransactions(transactions: DataFrame): DataFrame = {
+    transactions
+      .withColumn("InvoiceNo", trim(col("InvoiceNo")))
+      .withColumn("Country", trim(col("Country")))
+      .withColumn("InvoiceDate", trim(col("InvoiceDate")))
+      .withColumn("CustomerID", nullif(trim(col("CustomerID")), lit("")))
+      .filter(
+        length(col("InvoiceNo")) > 0 &&
+          !upper(col("InvoiceNo")).startsWith("C") &&
+          col("Quantity") > 0 &&
+          col("UnitPrice") > 0 &&
+          length(col("Country")) > 0 &&
+          length(col("InvoiceDate")) > 0
+      )
+      .withColumn("TotalSales", col("Quantity") * col("UnitPrice"))
   }
 }
