@@ -1,10 +1,13 @@
 import java.nio.file.Files
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, upper}
-import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType}
+import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, try_to_timestamp, upper}
+import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType, TimestampType}
 
 object RetailStreaming {
+  private val watermarkDelay = "10 minutes"
+  private val invoiceDatePattern = "yyyy-MM-dd'T'HH:mm[:ss[.SSSSSSSSS]]"
+
   private val transactionSchema = StructType(Seq(
     StructField("InvoiceNo", StringType, nullable = true),
     StructField("StockCode", StringType, nullable = true),
@@ -18,8 +21,9 @@ object RetailStreaming {
 
   def main(args: Array[String]): Unit = {
     val spark = SparkSession.builder()
-      .appName("Retail Kafka Data Cleaning Test")
+      .appName("Retail Kafka Event Time Test")
       .master("local[2]")
+      .config("spark.sql.session.timeZone", "UTC")
       .getOrCreate()
 
     try {
@@ -33,11 +37,12 @@ object RetailStreaming {
 
       val transactions = parseTransactions(jsonMessages)
       val cleanSales = cleanTransactions(transactions)
-      cleanSales.printSchema()
+      val salesWithEventTime = withEventTime(cleanSales).withWatermark("EventTime", watermarkDelay)
+      salesWithEventTime.printSchema()
 
       // Replay from the earliest offsets with a fresh checkpoint for this test.
-      val checkpoint = Files.createTempDirectory("retail-kafka-data-cleaning-")
-      val query = cleanSales.writeStream
+      val checkpoint = Files.createTempDirectory("retail-kafka-event-time-")
+      val query = salesWithEventTime.writeStream
         .format("console")
         .outputMode("append")
         .option("numRows", "100")
@@ -86,5 +91,11 @@ object RetailStreaming {
           length(col("InvoiceDate")) > 0
       )
       .withColumn("TotalSales", col("Quantity") * col("UnitPrice"))
+  }
+
+  def withEventTime(cleanSales: DataFrame): DataFrame = {
+    cleanSales
+      .withColumn("EventTime", try_to_timestamp(col("InvoiceDate"), lit(invoiceDatePattern)).cast(TimestampType))
+      .filter(col("EventTime").isNotNull)
   }
 }
