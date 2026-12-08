@@ -2,6 +2,7 @@ import java.nio.file.Files
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, try_to_timestamp, upper}
+import org.apache.spark.sql.functions.{count, sum, window}
 import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType, TimestampType}
 
 object RetailStreaming {
@@ -21,9 +22,10 @@ object RetailStreaming {
 
   def main(args: Array[String]): Unit = {
     val spark = SparkSession.builder()
-      .appName("Retail Kafka Event Time Test")
+      .appName("Retail Hourly Sales")
       .master("local[2]")
       .config("spark.sql.session.timeZone", "UTC")
+      .config("spark.sql.shuffle.partitions", "2")
       .getOrCreate()
 
     try {
@@ -37,12 +39,12 @@ object RetailStreaming {
 
       val transactions = parseTransactions(jsonMessages)
       val cleanSales = cleanTransactions(transactions)
-      val salesWithEventTime = withEventTime(cleanSales).withWatermark("EventTime", watermarkDelay)
-      salesWithEventTime.printSchema()
+      val hourlySales = aggregateHourlySales(withEventTime(cleanSales))
+      hourlySales.printSchema()
 
       // Replay from the earliest offsets with a fresh checkpoint for this test.
-      val checkpoint = Files.createTempDirectory("retail-kafka-event-time-")
-      val query = salesWithEventTime.writeStream
+      val checkpoint = Files.createTempDirectory("retail-kafka-window-aggregation-")
+      val query = hourlySales.writeStream
         .format("console")
         .outputMode("append")
         .option("numRows", "100")
@@ -97,5 +99,17 @@ object RetailStreaming {
     cleanSales
       .withColumn("EventTime", try_to_timestamp(col("InvoiceDate"), lit(invoiceDatePattern)).cast(TimestampType))
       .filter(col("EventTime").isNotNull)
+  }
+
+  def aggregateHourlySales(salesWithEventTime: DataFrame): DataFrame = {
+    salesWithEventTime
+      .withWatermark("EventTime", watermarkDelay)
+      .groupBy(window(col("EventTime"), "1 hour").as("SalesHour"), col("Country"))
+      .agg(sum(col("TotalSales")).as("HourlyTotalSales"), count(lit(1)).as("TransactionCount"))
+      .select(
+        col("SalesHour.start").as("WindowStart"),
+        col("SalesHour.end").as("WindowEnd"),
+        col("Country"), col("HourlyTotalSales"), col("TransactionCount")
+      )
   }
 }
