@@ -2,7 +2,7 @@ import java.nio.file.Files
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, try_to_timestamp, upper}
-import org.apache.spark.sql.functions.{count, sum, window}
+import org.apache.spark.sql.functions.{approx_count_distinct, count, sum, window}
 import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType, TimestampType}
 
 object RetailStreaming {
@@ -105,11 +105,15 @@ object RetailStreaming {
     salesWithEventTime
       .withWatermark("EventTime", watermarkDelay)
       .groupBy(window(col("EventTime"), "1 hour").as("SalesHour"), col("Country"))
-      .agg(sum(col("TotalSales")).as("HourlyTotalSales"), count(lit(1)).as("TransactionCount"))
+      .agg(
+        sum(col("TotalSales")).as("HourlyTotalSales"),
+        count(lit(1)).as("TransactionCount"),
+        approx_count_distinct(col("CustomerID"), 0.05).as("EstimatedCustomers")
+      )
       .select(
         col("SalesHour.start").as("WindowStart"),
         col("SalesHour.end").as("WindowEnd"),
-        col("Country"), col("HourlyTotalSales"), col("TransactionCount")
+        col("Country"), col("HourlyTotalSales"), col("TransactionCount"), col("EstimatedCustomers")
       )
   }
 }
