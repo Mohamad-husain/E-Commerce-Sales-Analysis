@@ -21,7 +21,7 @@ function toIsoString(value: unknown): string {
   return value instanceof Date ? value.toISOString() : new Date(String(value)).toISOString();
 }
 
-/** Maps one `hourly_country_sales` document to the JSON row sent to the browser. */
+/** Maps one `hourly_sales` document to the JSON row sent to the browser. */
 export function docToHourlyRow(doc: Document): HourlyRow {
   return {
     windowStart: toIsoString(doc.WindowStart),

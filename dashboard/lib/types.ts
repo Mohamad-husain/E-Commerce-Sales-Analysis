@@ -2,7 +2,7 @@
 // MongoDB documents are converted to these plain JSON types on the server
 // (see transform.ts), so the browser never sees Decimal128 or Date objects.
 
-/** One country in one hour, from the `hourly_country_sales` collection. */
+/** One country in one hour, from the `hourly_sales` collection. */
 export interface HourlyRow {
   /** Inclusive start of the hour, ISO string in UTC. */
   windowStart: string;
