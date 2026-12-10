@@ -1,0 +1,29 @@
+# MongoDB for the E-Commerce Sales Analysis pipeline.
+#
+# This file is used together with the team's docker-compose.yml (Kafka):
+#   docker compose -f docker-compose.yml -f docker-compose.mongo.yml up -d
+#
+# Spark (running on Windows) and the dashboard connect to: mongodb://localhost:27017
+# Containers on the same Compose network connect to:       mongodb://mongodb:27017
+
+services:
+  mongodb:
+    image: mongo:8.0.34
+    hostname: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      # Keeps stored summaries between restarts.
+      - mongo_data:/data/db
+      # Scripts in this folder run once, when the data volume is empty.
+      # They create the collections and unique indexes.
+      - ./mongo/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  mongo_data:
