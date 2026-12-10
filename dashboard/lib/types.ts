@@ -17,6 +17,12 @@ export interface HourlyRow {
   estimatedCustomers: number | null;
 }
 
+/** One country's total for one day, from the `daily_analytics` collection (Spark SQL batch). */
+export interface DailyTotal {
+  country: string;
+  dailyTotalSales: number;
+}
+
 /** One dataset size from the `hll_benchmark` collection. */
 export interface BenchmarkRow {
   dataset: string;

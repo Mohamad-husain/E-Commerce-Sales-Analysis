@@ -1,11 +1,12 @@
 import { MongoNetworkError, MongoServerSelectionError } from "mongodb";
 import { getDb } from "./mongo";
 import { docToHourlyRow, toNumber } from "./transform";
-import type { BenchmarkRow, HourlyRow } from "./types";
+import type { BenchmarkRow, DailyTotal, HourlyRow } from "./types";
 
 // Collection names agreed with the team (see BatchAnalytics.scala and mongo/init).
 const HOURLY = "hourly_sales";
 const BENCHMARK = "hll_benchmark";
+const DAILY = "daily_analytics"; // written by the Spark SQL batch job (BatchAnalytics)
 
 const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -55,6 +56,17 @@ export async function getHourly(day: Date): Promise<HourlyRow[]> {
     .sort({ WindowStart: 1, Country: 1 })
     .toArray();
   return docs.map(docToHourlyRow);
+}
+
+/** Spark SQL daily totals per country for one UTC day; empty when the batch has not covered it. */
+export async function getDailyTotals(day: Date): Promise<DailyTotal[]> {
+  const db = await getDb();
+  const docs = await db
+    .collection(DAILY)
+    // The batch job stores the day as a "yyyy-MM-dd" string.
+    .find({ Date: day.toISOString().slice(0, 10) }, { projection: { _id: 0, Country: 1, DailyTotalSales: 1 } })
+    .toArray();
+  return docs.map((doc) => ({ country: String(doc.Country), dailyTotalSales: toNumber(doc.DailyTotalSales) }));
 }
 
 /** HyperLogLog++ vs exact benchmark results, smallest dataset first. */

@@ -2,7 +2,7 @@
 
 A Next.js dashboard for the E-Commerce Sales Analysis pipeline. It reads the hourly sales that Spark writes to MongoDB and shows:
 
-- **KPI cards**: total sales, peak hour and top country for the selected day.
+- **KPI cards**: total sales, peak hour and top country for the selected day. Total sales and top country come from the Spark SQL daily analytics (`daily_analytics`); the peak hour comes from the hourly rows.
 - **Hourly sales**: total sales of all countries per hour, with the peak hour marked.
 - **Estimated customers by country**: distinct customers per hour estimated with HyperLogLog++, for the six most active countries, with an option to exclude the United Kingdom.
 - **HyperLogLog++ vs exact count**: relative error, peak execution memory and runtime from the `hll_benchmark` collection.
@@ -124,6 +124,16 @@ Database `retail` at `mongodb://localhost:27017`.
 
 Unique index: `{ WindowStart: 1, WindowEnd: 1, Country: 1 }`.
 
+**`daily_analytics`**: written by the Spark SQL batch job, read by the Total Sales and Top Country KPI cards. One document per country per day.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `Country` | String | Customer country |
+| `Date` | String (`yyyy-MM-dd`) | The day |
+| `DailyTotalSales` | Decimal128 | Sum of the country's hourly sales that day |
+
+If a day has no documents here, or its totals no longer match `hourly_sales` (for example, the stream wrote more hours after the batch ran), the cards use totals calculated from the hourly rows and say so under the cards. Run the batch job again to bring them back in line.
+
 **`hll_benchmark`**: one document per input size, read by the benchmark table.
 
 | Field | Type |
@@ -142,6 +152,7 @@ Unique index: `{ Dataset: 1 }`.
 | --- | --- |
 | `GET /api/days` | Days that have sales, as `YYYY-MM-DD` strings |
 | `GET /api/hourly?day=YYYY-MM-DD` | Hourly rows for that UTC day. A malformed day returns `400`. |
+| `GET /api/daily?day=YYYY-MM-DD` | Spark SQL daily totals per country for that day (`[]` when none). A malformed day returns `400`. |
 | `GET /api/benchmark` | Benchmark rows |
 
 When MongoDB is not reachable, every route returns `503` with `{"error":"Database unavailable"}`, and the page shows that message.
