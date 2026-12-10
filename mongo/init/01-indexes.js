@@ -13,7 +13,7 @@ const retail = db.getSiblingDB("retail");
 
 // Creates a collection only if it does not exist yet, so the script can be re-run.
 function ensureCollection(name) {
-  if (!retail.getCollectionNames().includes(name)) ensureCollection(name);
+  if (!retail.getCollectionNames().includes(name)) retail.createCollection(name);
 }
 
 // Hourly sales per country, written by the Spark Structured Streaming job.
