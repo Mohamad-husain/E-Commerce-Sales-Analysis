@@ -74,6 +74,19 @@ Then replay the dataset into Kafka from a second window (`100` events per second
 
 The stream keeps its progress in `checkpoints/mongo-hourly-sales`. The last hours of a finite replay stay open, because no later event moves the watermark past them. Run the batch mode to complete them.
 
+#### Reset before a fresh live demo
+
+The stream resumes from its checkpoint, and Kafka keeps every message the producer sent, so replaying the same rows again would count them twice. To show the dashboard filling up from nothing, stop the stream (`Ctrl+C`) and reset both:
+
+```powershell
+Remove-Item -Recurse -Force checkpoints\mongo-hourly-sales
+docker compose -f docker-compose.yml -f docker-compose.mongo.yml exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic retail-transactions
+docker compose -f docker-compose.yml -f docker-compose.mongo.yml up -d kafka-topic-init
+docker compose -f docker-compose.yml -f docker-compose.mongo.yml exec -T mongodb mongosh retail --quiet --eval "db.hourly_sales.deleteMany({})"
+```
+
+Then start the stream and the producer again. After the demo, run the batch mode to load every hour again.
+
 ### 4. Start the dashboard
 
 From the `dashboard` folder:
