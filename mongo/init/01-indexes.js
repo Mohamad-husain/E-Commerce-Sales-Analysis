@@ -25,14 +25,6 @@ retail.hourly_sales.createIndex(
   { unique: true, name: "uniq_window_country" }
 );
 
-// Daily totals per country, written by the Spark SQL batch job.
-// Fields: Day, Country, DailyTotalSales.
-ensureCollection("daily_country_totals");
-retail.daily_country_totals.createIndex(
-  { Day: 1, Country: 1 },
-  { unique: true, name: "uniq_day_country" }
-);
-
 // HyperLogLog++ vs exact countDistinct benchmark results, one row per dataset size.
 // Fields: Dataset, Records, ExactTimeMs, HllTimeMs, ExactPeakMemoryMB,
 //         HllPeakMemoryMB, MeanRelativeErrorPct.
