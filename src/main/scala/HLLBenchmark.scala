@@ -45,8 +45,6 @@ object HLLBenchmark {
         val fullSales = RetailStreaming.withEventTime(cleanSales).cache()
         val fullRecordCount = fullSales.count()
 
-        println("Dataset | Records | Exact time ms | HLL++ time ms | Exact peak memory MB | HLL++ peak memory MB | Mean relative error %")
-
         SampleSizes.filter(_ < fullRecordCount).foreach { size =>
           val sample = fullSales.limit(size).cache()
           try {
@@ -126,14 +124,24 @@ object HLLBenchmark {
       }
     }
 
-    val meanError = if (relativeErrors.isEmpty) "n/a" else f"${relativeErrors.sum / relativeErrors.length * 100.0}%.4f"
+    val meanError = if (relativeErrors.isEmpty) None else Some(relativeErrors.sum / relativeErrors.length * 100.0)
     val exactMillis = exact.elapsedNanos / 1000000.0
     val approximateMillis = approximate.elapsedNanos / 1000000.0
     val exactPeakMegabytes = exact.peakExecutionMemory / (1024.0 * 1024.0)
     val approximatePeakMegabytes = approximate.peakExecutionMemory / (1024.0 * 1024.0)
 
-    println(f"$label | $recordCount%,d | $exactMillis%.2f | $approximateMillis%.2f | " +
-      f"$exactPeakMegabytes%.2f | $approximatePeakMegabytes%.2f | $meanError")
+    import spark.implicits._
+    Seq((label, recordCount, exactMillis, approximateMillis, exactPeakMegabytes, approximatePeakMegabytes, meanError))
+      .toDF("Dataset", "Records", "ExactTimeMs", "HllTimeMs", "ExactPeakMemoryMB", "HllPeakMemoryMB", "MeanRelativeErrorPct")
+      .write
+      .format("mongodb")
+      .mode("append")
+      .option("database", "retail")
+      .option("collection", "hll_benchmark")
+      .option("operationType", "replace")
+      .option("idFieldList", "Dataset")
+      .option("upsertDocument", "true")
+      .save()
   }
 
   private def measureCount(
