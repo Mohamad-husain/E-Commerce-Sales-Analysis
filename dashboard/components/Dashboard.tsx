@@ -7,14 +7,21 @@ import { CountryCustomersChart } from "./CountryCustomersChart";
 import { HourlySalesChart } from "./HourlySalesChart";
 import { KpiCards } from "./KpiCards";
 import { formatDay } from "@/lib/format";
+import { resolveKpis } from "@/lib/kpi";
 import { pivotCustomersByHour, salesByHour } from "@/lib/pivot";
-import { summarize } from "@/lib/transform";
-import type { BenchmarkRow, HourlyRow } from "@/lib/types";
+import type { BenchmarkRow, DailyTotal, HourlyRow } from "@/lib/types";
 import { useJson, type LoadState } from "@/lib/useJson";
 
 // While the Spark stream is running, new hours keep arriving in MongoDB.
 const REFRESH_MS = 15_000;
 const MAX_COUNTRIES = 6;
+
+// Says where Total Sales and Top Country came from.
+const KPI_NOTES = {
+  batch: "Total sales and top country from the Spark SQL daily analytics.",
+  missing: "Daily analytics for this day are not available yet. Total sales and top country are calculated from hourly data.",
+  stale: "Daily analytics for this day are out of date. Total sales and top country are calculated from hourly data.",
+};
 
 /** Turns a loading or error state into the matching placeholder message. */
 function statusMessage(state: LoadState<unknown>) {
@@ -33,10 +40,16 @@ export function Dashboard() {
   const day = chosenDay ?? dayList.at(-1) ?? null;
 
   const hourly = useJson<HourlyRow[]>(day ? `/api/hourly?day=${day}` : null, REFRESH_MS);
+  const daily = useJson<DailyTotal[]>(day ? `/api/daily?day=${day}` : null, REFRESH_MS);
   const benchmark = useJson<BenchmarkRow[]>("/api/benchmark", REFRESH_MS);
 
   const rows = useMemo(() => (hourly.status === "ok" ? hourly.data : []), [hourly]);
-  const summary = useMemo(() => (rows.length > 0 ? summarize(rows) : null), [rows]);
+  // Wait for the daily analytics request so the cards don't switch source on load.
+  // If it fails, the hourly totals are used instead.
+  const kpis = useMemo(
+    () => (daily.status === "loading" ? null : resolveKpis(rows, daily.status === "ok" ? daily.data : null)),
+    [rows, daily],
+  );
   const sales = useMemo(() => salesByHour(rows), [rows]);
   const customers = useMemo(
     () => pivotCustomersByHour(rows, { excludeUK, maxCountries: MAX_COUNTRIES }),
@@ -79,7 +92,10 @@ export function Dashboard() {
         <Placeholder>No hourly sales in MongoDB yet. Run the Spark job to load data.</Placeholder>
       )}
 
-      <KpiCards summary={summary} />
+      <KpiCards
+        summary={kpis?.summary ?? null}
+        note={kpis?.summary ? KPI_NOTES[kpis.source === "batch" ? "batch" : (kpis.reason ?? "missing")] : undefined}
+      />
 
       <Card title="Hourly sales" subtitle={day ? `All countries · ${formatDay(day)}` : undefined}>
         {statusMessage(hourly) ??
