@@ -7,7 +7,7 @@ A Next.js dashboard for the E-Commerce Sales Analysis pipeline. It reads the hou
 - **Estimated customers by country**: distinct customers per hour estimated with HyperLogLog++, for the six most active countries, with an option to exclude the United Kingdom.
 - **HyperLogLog++ vs exact count**: relative error, peak execution memory and runtime from the `hll_benchmark` collection.
 
-All times are UTC, matching the Spark job. Sales are in pounds sterling, the currency of the UCI Online Retail dataset. The page refreshes every 15 seconds, so hours written by the streaming job appear without reloading.
+All times are UTC, matching the Spark job. Sales are in pounds sterling, the currency of the UCI Online Retail dataset. In streaming mode, Spark upserts partial hourly totals every 30 seconds and the page refreshes on the same interval, so incoming records appear without reloading.
 
 ## Requirements
 
@@ -56,7 +56,7 @@ Choose one of the two modes of `MongoHourlySales`.
 
 The last line of the output should be `Upserted 4566 hourly rows into retail.hourly_sales`.
 
-**Stream** reads the Kafka topic and writes each hour once the 10-minute watermark closes it. Start it in its own PowerShell window and leave it running:
+**Stream** reads the Kafka topic and upserts the current partial hourly totals every 30 seconds. Start it in its own PowerShell window and leave it running:
 
 ```powershell
 & "$env:SPARK_HOME\bin\spark-submit.cmd" --class MongoHourlySales --master "local[2]" `
@@ -64,15 +64,15 @@ The last line of the output should be `Upserted 4566 hourly rows into retail.hou
   $jar stream
 ```
 
-Then replay the dataset into Kafka from a second window (`100` events per second):
+Then replay the dataset into Kafka from a second window, sending 5,000 records every 30 seconds:
 
 ```powershell
 & "$env:SPARK_HOME\bin\spark-submit.cmd" --class Producer --master "local[2]" `
   --packages "org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0" `
-  $jar 100
+  $jar paced 5000 30
 ```
 
-The stream keeps its progress in `checkpoints/mongo-hourly-sales`. The last hours of a finite replay stay open, because no later event moves the watermark past them. Run the batch mode to complete them.
+The producer sends the first batch immediately, then starts each next batch 30 seconds later. The stream keeps its progress in `checkpoints/mongo-hourly-sales`. Hourly rows update as records arrive; the last event-time windows remain available as partial totals when the finite replay ends.
 
 #### Reset before a fresh live demo
 

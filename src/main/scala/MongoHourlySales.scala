@@ -4,6 +4,7 @@ import java.nio.file.Files
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.DecimalType
+import org.apache.spark.sql.streaming.Trigger
 
 /**
  * Writes hourly sales per country to MongoDB for the dashboard.
@@ -121,8 +122,10 @@ object MongoHourlySales {
     val hourly = hourlyForMongo(RetailStreaming.withEventTime(cleanSales))
 
     val query = hourly.writeStream
-      // Append: each hour is written once, after the watermark finalizes it.
-      .outputMode("append")
+      // Upsert the current partial value each trigger so the dashboard can show
+      // an hour while its transactions are still arriving.
+      .outputMode("update")
+      .trigger(Trigger.ProcessingTime("30 seconds"))
       .option("checkpointLocation", StreamCheckpoint)
       .foreachBatch { (batch: DataFrame, batchId: Long) =>
         // A retried micro-batch writes the same keys again; the upsert makes that safe.

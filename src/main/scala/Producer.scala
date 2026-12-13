@@ -7,6 +7,7 @@ import java.util.concurrent.locks.LockSupport
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.kafka.clients.producer.{Callback, KafkaProducer, ProducerConfig, ProducerRecord, RecordMetadata}
 import org.apache.kafka.common.serialization.StringSerializer
+import scala.collection.mutable.ArrayBuffer
 
 import scala.util.control.NonFatal
 
@@ -16,8 +17,20 @@ object Producer {
   private val DefaultRate = 100L
   private val jsonMapper = new ObjectMapper()
 
-  /** Usage: Producer [recordsPerSecond=100] [maxRecords=all] [excelPath] */
+  /** Usage: Producer [recordsPerSecond=100] [maxRecords=all] [excelPath]
+    *        Producer paced [recordsPerBatch=5000] [intervalSeconds=30] [excelPath]
+    */
   def main(args: Array[String]): Unit = {
+    if (args.headOption.contains("paced")) {
+      val recordsPerBatch = args.lift(1).map(_.toInt).getOrElse(5000)
+      val intervalSeconds = args.lift(2).map(_.toLong).getOrElse(30L)
+      val path = args.lift(3).getOrElse(ExcelReader.DefaultPath)
+      require(recordsPerBatch > 0, "recordsPerBatch must be greater than zero")
+      require(intervalSeconds > 0, "intervalSeconds must be greater than zero")
+      runPaced(recordsPerBatch, intervalSeconds, path)
+      return
+    }
+
     val rate = args.lift(0).map(_.toLong).getOrElse(DefaultRate)
     val maxRecords = args.lift(1).map(_.toLong)
     val path = args.lift(2).getOrElse(ExcelReader.DefaultPath)
@@ -77,6 +90,85 @@ object Producer {
     }
 
     readFailure.foreach(error => throw new RuntimeException("Excel reading failed", error))
+  }
+
+  /** Replay a finite set of rows in batches, starting each batch at the given interval. */
+  private def runPaced(recordsPerBatch: Int, intervalSeconds: Long, path: String): Unit = {
+    val properties = new Properties()
+    properties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, BootstrapServers)
+    properties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, classOf[StringSerializer].getName)
+    properties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, classOf[StringSerializer].getName)
+    properties.put(ProducerConfig.ACKS_CONFIG, "all")
+    properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true")
+
+    val producer = new KafkaProducer[String, String](properties)
+    val batch = ArrayBuffer.empty[RetailTransaction]
+    val intervalNanos = intervalSeconds * 1_000_000_000L
+    var nextBatchAt = System.nanoTime()
+    var batchNumber = 0L
+    var attempted = 0L
+    var sent = 0L
+    var failed = 0L
+    var readFailure: Option[Throwable] = None
+
+    def publishBatch(): Unit = {
+      if (batch.nonEmpty) {
+        waitUntil(nextBatchAt)
+        val rows = batch.toVector
+        batch.clear()
+        rows.foreach { transaction =>
+          attempted += 1
+          try {
+            producer.send(new ProducerRecord[String, String](Topic, toJson(transaction)), new Callback {
+              override def onCompletion(metadata: RecordMetadata, exception: Exception): Unit = {
+                if (exception == null) sent += 1
+                else {
+                  failed += 1
+                  System.err.println(s"Kafka send failed: ${exception.getMessage}")
+                }
+              }
+            })
+          } catch {
+            case NonFatal(error) =>
+              failed += 1
+              System.err.println(s"Kafka send failed: ${error.getMessage}")
+          }
+        }
+        producer.flush()
+        batchNumber += 1
+        println(s"Batch $batchNumber: sent ${rows.size} records to Kafka")
+        nextBatchAt = System.nanoTime() + intervalNanos
+      }
+    }
+
+    try {
+      ExcelReader.foreachRecord(path)(_ => ()) { transaction =>
+        batch += transaction
+        if (batch.size >= recordsPerBatch) publishBatch()
+      }
+      publishBatch()
+    } catch {
+      case NonFatal(error) =>
+        readFailure = Some(error)
+        System.err.println(s"Producer stopped: ${error.getMessage}")
+    } finally {
+      try producer.flush()
+      catch { case NonFatal(error) => System.err.println(s"Kafka flush failed: ${error.getMessage}") }
+      try producer.close(Duration.ofSeconds(30))
+      catch { case NonFatal(error) => System.err.println(s"Kafka close failed: ${error.getMessage}") }
+      println(s"Records attempted: $attempted; sent: $sent; failed: $failed")
+    }
+
+    readFailure.foreach(error => throw new RuntimeException("Excel reading failed", error))
+  }
+
+  private def waitUntil(due: Long): Unit = {
+    var remaining = due - System.nanoTime()
+    while (remaining > 0) {
+      LockSupport.parkNanos(remaining)
+      if (Thread.currentThread().isInterrupted) throw new InterruptedException("Producer interrupted")
+      remaining = due - System.nanoTime()
+    }
   }
 
   /** Exposed for a small serialization check as well as the Producer itself. */

@@ -12,8 +12,8 @@ import { pivotCustomersByHour, salesByHour } from "@/lib/pivot";
 import type { BenchmarkRow, DailyTotal, HourlyRow } from "@/lib/types";
 import { useJson, type LoadState } from "@/lib/useJson";
 
-// While the Spark stream is running, new hours keep arriving in MongoDB.
-const REFRESH_MS = 15_000;
+// Match the Spark streaming trigger so each refresh can pick up its latest upserts.
+const REFRESH_MS = 30_000;
 const MAX_COUNTRIES = 6;
 
 // Says where Total Sales and Top Country came from.
