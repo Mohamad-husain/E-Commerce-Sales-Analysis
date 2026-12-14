@@ -130,8 +130,7 @@ object MongoHourlySales {
     val hourly = hourlyForMongo(uniqueSales)
 
     val triggerText = sys.env.getOrElse("SPARK_TRIGGER_INTERVAL", "5 seconds")
-    val triggerMillis = "(?i)\\s*(\\d+)\\s*(seconds?|secs?|s)\\s*".r
-      .findFirstMatchIn(triggerText).map(m => m.group(1).toLong * 1000).getOrElse(5000L)
+    val triggerMillis = triggerIntervalMillis(triggerText)
     val listener = new StreamingMetricsListener(sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
       sys.env.getOrElse("KAFKA_TOPIC", "retail-transactions"), triggerMillis)
     spark.streams.addListener(listener)
@@ -159,6 +158,13 @@ object MongoHourlySales {
     query.awaitTermination()
   }
 
+  private def triggerIntervalMillis(value: String): Long = {
+    val interval = scala.concurrent.duration.Duration(value)
+    require(interval.isFinite && interval.toMillis > 0,
+      s"SPARK_TRIGGER_INTERVAL must be a finite positive duration: '$value'")
+    interval.toMillis
+  }
+
   private final class StreamingMetricsListener(bootstrap: String, topic: String, triggerMillis: Long)
       extends StreamingQueryListener {
     private val mapper = new ObjectMapper()
@@ -175,19 +181,18 @@ object MongoHourlySales {
       totalRows += p.numInputRows
       val now = System.currentTimeMillis()
       val executionMs = Option(p.durationMs.get("triggerExecution")).map(_.longValue()).getOrElse(0L)
-      // Spark doesn't expose a standalone schedule-lag field; execution time beyond
-      // the configured trigger is a concrete overrun indicator, not a queue estimate.
-      val schedulingDelayMs = math.max(0L, executionMs - triggerMillis)
+      // This is execution time beyond the configured trigger interval, not scheduler queue delay.
+      val triggerOverrunMs = math.max(0L, executionMs - triggerMillis)
       val backlog = kafkaBacklog(p)
       val backlogText = backlog.map(_.toString).getOrElse("unavailable")
       val startOffsets = p.sources.map(_.startOffset).mkString(";")
       val endOffsets = p.sources.map(_.endOffset).mkString(";")
-      println(f"Spark Progress: batch=${p.batchId} rows=${p.numInputRows} input=${p.inputRowsPerSecond}%.1f rows/sec processed=${p.processedRowsPerSecond}%.1f rows/sec execution=${executionMs} ms triggerOverrun=$schedulingDelayMs ms kafkaBacklog=$backlogText eventTime=${p.eventTime} offsets=$startOffsets -> $endOffsets")
+      println(f"Spark Progress: batch=${p.batchId} rows=${p.numInputRows} input=${p.inputRowsPerSecond}%.1f rows/sec processed=${p.processedRowsPerSecond}%.1f rows/sec execution=${executionMs} ms triggerOverrun=$triggerOverrunMs ms kafkaBacklog=$backlogText eventTime=${p.eventTime} offsets=$startOffsets -> $endOffsets")
       PipelineMetricsStore.replace("spark", "status" -> "running", "topic" -> topic, "batchId" -> p.batchId,
         "numInputRows" -> p.numInputRows, "totalInputRows" -> totalRows,
         "inputRowsPerSecond" -> p.inputRowsPerSecond, "processedRowsPerSecond" -> p.processedRowsPerSecond,
         "durationMs" -> p.durationMs.toString, "executionDurationMs" -> executionMs,
-        "schedulingDelayMs" -> schedulingDelayMs, "triggerIntervalMs" -> triggerMillis,
+        "schedulingDelayMs" -> triggerOverrunMs, "triggerIntervalMs" -> triggerMillis,
         "eventTime" -> p.eventTime.toString, "sources" -> p.sources.map(_.description).mkString("; "),
         "startOffsets" -> startOffsets, "endOffsets" -> endOffsets,
         "kafkaBacklog" -> backlog.map(Long.box).orNull, "backlogStatus" -> (if (backlog.isDefined) "available" else "unavailable"),

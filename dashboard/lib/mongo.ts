@@ -30,10 +30,3 @@ function getClient(): Promise<MongoClient> {
 export async function getDb(): Promise<Db> {
   return (await getClient()).db(dbName);
 }
-
-/** Closes the shared client. Used by command-line scripts when they finish. */
-export async function closeDb(): Promise<void> {
-  const pending = globalForMongo.mongoClientPromise;
-  globalForMongo.mongoClientPromise = undefined;
-  if (pending) await (await pending).close();
-}

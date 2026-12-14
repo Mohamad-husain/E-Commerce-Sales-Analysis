@@ -9,5 +9,6 @@ lazy val root = (project in file("."))
     libraryDependencies += "org.apache.poi" % "poi-ooxml" % "6.0.0",
     libraryDependencies += "org.apache.kafka" % "kafka-clients" % "4.4.0",
     libraryDependencies += "org.mongodb" % "mongodb-driver-sync" % "5.1.4",
+    libraryDependencies += "org.mongodb.spark" %% "mongo-spark-connector" % "11.1.0" % Test,
     libraryDependencies += "com.fasterxml.jackson.core" % "jackson-databind" % "2.23.0"
   )

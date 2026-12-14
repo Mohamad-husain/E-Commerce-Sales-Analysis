@@ -10,7 +10,7 @@ UCI Online Retail.xlsx -> Scala/Apache POI producer -> Kafka: retail-transaction
  -> BatchAnalytics/Spark SQL -> MongoDB daily_analytics -> Next.js dashboard
 ```
 
-Spark parses and cleans events, deduplicates stable event IDs while watermark state is retained, uses UTC one-hour country windows with a 10-minute watermark, and estimates distinct purchasing customers with `approx_count_distinct` (RSD 0.05). Its processing-time trigger defaults to 5 seconds and does not cap batches at 200 rows. Spark upserts the current hourly aggregates and their update time to MongoDB. The dashboard polls the pipeline metrics and sales data every 5 seconds and follows the day most recently updated by Spark, so its charts and headline sales change while the producer is running. The hourly points are historical event-time hours from the workbook, not the computer's current clock hour.
+Spark parses and cleans events, deduplicates stable event IDs while watermark state is retained, uses UTC one-hour country windows with a 10-minute watermark, and estimates distinct purchasing customers with `approx_count_distinct` (RSD 0.05). Its processing-time trigger defaults to 5 seconds and does not cap batches at 200 rows. Spark upserts the current hourly aggregates and their update time to MongoDB. The dashboard polls pipeline metrics and sales data every 5 seconds, follows the day most recently updated by Spark, and uses daily Spark SQL results when they match the hourly records. The hourly points are historical event-time hours from the workbook, not the computer's current clock hour.
 
 ### Sales definitions and limits
 
@@ -22,8 +22,9 @@ Spark parses and cleans events, deduplicates stable event IDs while watermark st
 ## Components
 
 - `src/main/scala/Producer.scala`, `ExcelReader.scala`: incremental XLSX reading, JSON serialization, Kafka delivery callbacks, rate limiting, progress metrics.
-- `RetailStreaming.scala`, `MongoHourlySales.scala`: Kafka Structured Streaming, validation, event-time windows, HLL++, checkpointing and MongoDB hourly upserts.
-- `BatchAnalytics.scala`, `BatchAnalyticsValidation.scala`: daily country sales, hourly-to-daily join and persisted-result validation.
+- `RetailStreaming.scala`, `MongoHourlySales.scala`: shared streaming transformations and the Kafka Structured Streaming entry point, with validation, event-time windows, HLL++, checkpointing and MongoDB hourly upserts.
+- `BatchAnalytics.scala`: daily country sales, hourly-to-daily join and persisted-result validation.
+- `src/test/scala/`: standalone Scala tests and `BatchAnalyticsValidation`; these are compiled/run manually and are not included in the application JAR.
 - `HLLBenchmark.scala`, `PeakMemoryListener.scala`: repeated exact/HLL++ comparison and Spark task execution memory measurement.
 - `dashboard/`: Next.js UI and MongoDB-backed API routes for sales, customers, benchmarks and pipeline metrics.
 - `docker-compose.yml`, `docker-compose.mongo.yml`, `mongo/init/01-indexes.js`: local Kafka/MongoDB setup and indexes.
@@ -51,14 +52,14 @@ The producer's 100/s setting is a configured pacing target, not a measured guara
 
 ## Run the system from the beginning (Windows PowerShell)
 
-The commands below start Kafka and MongoDB, build the Scala jobs, open the dashboard, start Spark, and replay the workbook. Use four PowerShell windows: setup/infrastructure, dashboard, Spark, and producer. Each window has its own environment, so set the same run ID, topic, and database wherever shown. A unique topic, database, and checkpoint isolate this run from old offsets and saved rows.
+The commands below start Kafka and MongoDB, build the Scala jobs, open the dashboard, start Spark, and replay the workbook. Use four PowerShell windows: setup/infrastructure, dashboard, Spark, and producer. Open each window at the project root; the dashboard window changes to `.\dashboard`. Each window has its own environment, so set the same run ID, topic, and database wherever shown. A unique topic, database, and checkpoint isolate this run from old offsets and saved rows.
 
 ### 0. Check tools, get the data, and build
 
 Install/configure JDK 21, sbt 1.10.3, Apache Spark 4.2.0, Docker Desktop with Compose, and Node.js 20.9 or later. Set JAVA_HOME, SPARK_HOME, and PATH so the commands below are available. In PowerShell window 1:
 
 ~~~powershell
-Set-Location C:\Users\lenovo\Desktop\ecommerce-sales-analysis
+Set-Location .
 java -version
 sbt --version
 docker compose version
@@ -101,7 +102,7 @@ Wait until Kafka and MongoDB are healthy in the ps output before creating the to
 In PowerShell window 2:
 
 ~~~powershell
-Set-Location C:\Users\lenovo\Desktop\ecommerce-sales-analysis\dashboard
+Set-Location .\dashboard
 if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
 notepad .env.local
 ~~~
@@ -127,7 +128,7 @@ Open http://localhost:3000 and leave this window running. If Next.js was already
 In PowerShell window 3, from the repository root, set the same run values and start Spark:
 
 ~~~powershell
-Set-Location C:\Users\lenovo\Desktop\ecommerce-sales-analysis
+Set-Location .
 $runId = 'demo01'
 $env:KAFKA_TOPIC = "retail-transactions-$runId"
 $env:KAFKA_BOOTSTRAP_SERVERS = 'localhost:9092'
@@ -146,7 +147,7 @@ Leave Spark running. It reads the Kafka topic on a five-second trigger and upser
 In PowerShell window 4, set the same topic and database. This example sends 5,000 rows at 100 rows/second:
 
 ~~~powershell
-Set-Location C:\Users\lenovo\Desktop\ecommerce-sales-analysis
+Set-Location .
 $runId = 'demo01'
 $env:KAFKA_TOPIC = "retail-transactions-$runId"
 $env:KAFKA_BOOTSTRAP_SERVERS = 'localhost:9092'
@@ -164,18 +165,19 @@ The dashboard marks Spark stale when it has not received a telemetry update for 
 
 ### Optional batch analytics after the full replay
 
-After all rows are processed, these optional jobs write daily analytics, validate them, and run the HLL++ benchmark. Set the same database in this PowerShell window:
+After all rows are processed, these optional jobs write daily analytics and run the HLL++ benchmark. Set the same database in this PowerShell window:
 
 ~~~powershell
-Set-Location C:\Users\lenovo\Desktop\ecommerce-sales-analysis
+Set-Location .
 $runId = 'demo01'
 $env:MONGODB_URI = 'mongodb://localhost:27017'
 $env:MONGODB_DB = "retail_$runId"
 $jar = '.\target\scala-2.13\ecommerce-sales-analysis_2.13-0.1.0-SNAPSHOT.jar'
 & "$env:SPARK_HOME\bin\spark-submit.cmd" --class BatchAnalytics --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0' $jar
-& "$env:SPARK_HOME\bin\spark-submit.cmd" --class BatchAnalyticsValidation --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0' $jar
 & "$env:SPARK_HOME\bin\spark-submit.cmd" --class HLLBenchmark --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0,org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0' $jar
 ~~~
+
+Run persisted daily-results validation from the repository root with `sbt "Test / runMain BatchAnalyticsValidation"`. It reads `MONGODB_URI` and `MONGODB_DB` and does not write to MongoDB.
 
 ### Stop and run again
 
@@ -189,15 +191,18 @@ This preserves Kafka and MongoDB volumes. To start a new independent replay with
 
 ## Tests
 
-Build Scala with `sbt package`. The standalone Scala checks can be run from the root using the packaged jar:
+Build the application with `sbt package`. Standalone Scala checks are under `src/test/scala`, so they are excluded from the application JAR. Compile and run them from the repository root:
 
 ```powershell
-$classes = @('ProducerJsonTest','ExcelReaderTest','RetailCleaningTest','RetailEventTimeTest','RetailWindowAggregationTest','RetailRecoveryTest')
+sbt "Test / compile"
+$classes = @('ProducerJsonTest','ExcelReaderTest','RetailCleaningTest','RetailEventTimeTest','RetailWindowAggregationTest','RetailRecoveryTest','BatchAnalyticsValidation')
 foreach ($class in $classes) {
-  & "$env:SPARK_HOME\bin\spark-submit.cmd" --class $class --packages 'org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0' $jar
+  sbt "Test / runMain $class"
   if ($LASTEXITCODE -ne 0) { throw "$class failed" }
 }
 ```
+
+`ExcelReaderTest` needs the local workbook. `BatchAnalyticsValidation` needs MongoDB reachable at the configured URI/database. The other checks use local Spark sessions, temporary files, or serialization only.
 
 From `dashboard/`, run `npm test`, `npm run lint`, and `npm run build`.
 

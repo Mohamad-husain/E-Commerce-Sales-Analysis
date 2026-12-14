@@ -1,8 +1,7 @@
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import com.mongodb.client.MongoClients
 import com.mongodb.client.model.{IndexOptions, Indexes}
-import org.bson.Document
-import org.apache.spark.sql.functions.{abs, col, count, date_format, lit, sum, to_date, when}
+import org.apache.spark.sql.functions.{abs, col, date_format, lit, sum, to_date, when}
 import org.apache.spark.sql.types.{DecimalType, LongType, StringType, StructField, StructType, TimestampType}
 
 object BatchAnalytics {
@@ -27,6 +26,7 @@ object BatchAnalytics {
       .appName("Retail Daily Analytics")
       .master("local[2]")
       .config("spark.sql.session.timeZone", "UTC")
+      .config("spark.sql.shuffle.partitions", sys.env.getOrElse("SPARK_SHUFFLE_PARTITIONS", "2"))
       .config("spark.mongodb.read.connection.uri", mongoUri)
       .config("spark.mongodb.read.database", database)
       .config("spark.mongodb.read.collection", collection)
@@ -34,18 +34,15 @@ object BatchAnalytics {
       .getOrCreate()
 
     try {
-      // Read hourly sales and display the daily totals.
       val hourlySales = spark.read.schema(hourlySalesSchema).format("mongodb").load()
       val results = addDailyTotals(hourlySales)
-      results.show(truncate = false)
 
-      // Rebuild this collection with string dates to replace the old BSON dates.
+      // Ensure the logical key exists before writing idempotent upserts.
       val mongo = MongoClients.create(mongoUri)
       try {
         val daily = mongo.getDatabase(database).getCollection("daily_analytics")
         daily.createIndex(Indexes.ascending("Country", "Date"),
           new IndexOptions().unique(true).name("uniq_country_date"))
-        daily.deleteMany(new Document())
       } finally mongo.close()
 
       results.select(
@@ -151,24 +148,4 @@ final case class DailyValidationReport(
     s"Daily analytics validation: countries=$countriesChecked, combinations=$combinationsChecked, " +
       s"matching=$matchingRecords, mismatching=$mismatchingRecords, missing=$missingRecords, " +
       s"duplicates=$duplicateRecords, totalAbsoluteDifference=$totalAbsoluteDifference"
-}
-
-object BatchAnalyticsValidation {
-  def main(args: Array[String]): Unit = {
-    val spark = SparkSession.builder()
-      .appName("Validate persisted daily sales analytics")
-      .master("local[2]")
-      .config("spark.sql.session.timeZone", "UTC")
-      .getOrCreate()
-    try {
-      spark.sparkContext.setLogLevel("WARN")
-      val report = BatchAnalytics.validateStoredTotals(spark,
-        sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017"),
-        sys.env.getOrElse("MONGODB_DB", "retail"),
-        "hourly_sales", "daily_analytics")
-      println(report.render)
-      require(report.mismatchingRecords == 0 && report.missingRecords == 0 && report.duplicateRecords == 0 &&
-        BigDecimal(report.totalAbsoluteDifference) == BigDecimal(0), "Persisted daily totals do not match hourly totals")
-    } finally spark.stop()
-  }
 }

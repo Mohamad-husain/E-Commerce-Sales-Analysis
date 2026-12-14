@@ -4,12 +4,37 @@ import java.sql.Timestamp
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.functions.{approx_count_distinct, col, countDistinct, when, window}
+import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType, StringType, StructField, StructType}
 
 object HLLBenchmark {
   private val RelativeStandardDeviation = 0.05
   private val SampleSizes = Seq(10000, 50000, 100000)
   private val WarmupRuns = 1
   private val MeasuredRuns = 3
+  private val MongoUri = sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017")
+  private val Database = sys.env.getOrElse("MONGODB_DB", "retail")
+  private val benchmarkSchema = StructType(Seq(
+    StructField("Dataset", StringType, nullable = false),
+    StructField("Records", LongType, nullable = false),
+    StructField("ExactCountTotal", DoubleType, nullable = false),
+    StructField("HllCountTotal", DoubleType, nullable = false),
+    StructField("ExactTimeMs", DoubleType, nullable = false),
+    StructField("HllTimeMs", DoubleType, nullable = false),
+    StructField("ExactTimeMinMs", DoubleType, nullable = false),
+    StructField("ExactTimeMaxMs", DoubleType, nullable = false),
+    StructField("HllTimeMinMs", DoubleType, nullable = false),
+    StructField("HllTimeMaxMs", DoubleType, nullable = false),
+    StructField("ExactPeakMemoryMB", DoubleType, nullable = false),
+    StructField("HllPeakMemoryMB", DoubleType, nullable = false),
+    StructField("MeanRelativeErrorPct", DoubleType, nullable = false),
+    StructField("MinRelativeErrorPct", DoubleType, nullable = false),
+    StructField("MaxRelativeErrorPct", DoubleType, nullable = false),
+    StructField("ExactRunTimesMs", ArrayType(DoubleType, containsNull = false), nullable = false),
+    StructField("HllRunTimesMs", ArrayType(DoubleType, containsNull = false), nullable = false),
+    StructField("BenchmarkRuns", IntegerType, nullable = false),
+    StructField("WarmupRuns", IntegerType, nullable = false),
+    StructField("MemoryMetric", StringType, nullable = false)
+  ))
 
   private final case class CountResult(rows: Array[Row], elapsedNanos: Long, peakExecutionMemory: Long)
   private final case class BenchmarkResult(
@@ -41,7 +66,8 @@ object HLLBenchmark {
       .appName("Hourly Customer Count Benchmark")
       .master("local[2]")
       .config("spark.sql.session.timeZone", "UTC")
-      .config("spark.sql.shuffle.partitions", "2")
+      .config("spark.sql.shuffle.partitions", sys.env.getOrElse("SPARK_SHUFFLE_PARTITIONS", "2"))
+      .config("spark.mongodb.write.connection.uri", MongoUri)
       .getOrCreate()
 
     try {
@@ -168,12 +194,15 @@ object HLLBenchmark {
       "max Spark TaskMetrics.peakExecutionMemory across tasks and measured runs; not JVM/process memory"
     )
 
-    import spark.implicits._
-    Seq(benchmark).toDF()
+    // Avoid Spark's generated product encoder for this private nested case class.
+    // A Row with an explicit schema keeps Spark code generation enabled.
+    val resultRow = Row.fromSeq(benchmark.productIterator.toSeq)
+    spark.createDataFrame(spark.sparkContext.parallelize(Seq(resultRow)), benchmarkSchema)
       .write
       .format("mongodb")
       .mode("append")
-      .option("database", "retail")
+      .option("connection.uri", MongoUri)
+      .option("database", Database)
       .option("collection", "hll_benchmark")
       .option("operationType", "replace")
       .option("idFieldList", "Dataset")

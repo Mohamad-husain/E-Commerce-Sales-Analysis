@@ -1,7 +1,4 @@
-import java.nio.file.Files
-
-import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.streaming.Trigger
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, try_to_timestamp, upper}
 import org.apache.spark.sql.functions.{abs, approx_count_distinct, count, sum, when, window}
 import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType, TimestampType}
@@ -21,45 +18,6 @@ object RetailStreaming {
     StructField("Country", StringType, nullable = true),
     StructField("EventId", StringType, nullable = true)
   ))
-
-  def main(args: Array[String]): Unit = {
-    val spark = SparkSession.builder()
-      .appName("Retail Hourly Sales")
-      .master("local[2]")
-      .config("spark.sql.session.timeZone", "UTC")
-      .config("spark.sql.shuffle.partitions", "2")
-      .getOrCreate()
-
-    try {
-      val jsonMessages = spark.readStream
-        .format("kafka")
-        .option("kafka.bootstrap.servers", sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"))
-        .option("subscribe", "retail-transactions")
-        .option("startingOffsets", "earliest")
-        .load()
-        .selectExpr("CAST(value AS STRING) AS json")
-
-      val transactions = parseTransactions(jsonMessages)
-      val cleanSales = cleanTransactions(transactions)
-      val hourlySales = aggregateHourlySales(deduplicateTransactions(withEventTime(cleanSales)))
-      hourlySales.printSchema()
-
-      // Replay from the earliest offsets with a fresh checkpoint for this test.
-      val checkpoint = Files.createTempDirectory("retail-kafka-window-aggregation-")
-      val query = hourlySales.writeStream
-        .format("console")
-        .outputMode("append")
-        .option("numRows", "100")
-        .option("truncate", "false")
-        .option("checkpointLocation", checkpoint.toUri.toString)
-        .trigger(Trigger.ProcessingTime(sys.env.getOrElse("SPARK_TRIGGER_INTERVAL", "5 seconds")))
-        .start()
-
-      query.awaitTermination()
-    } finally {
-      spark.stop()
-    }
-  }
 
   def parseTransactions(jsonMessages: DataFrame): DataFrame = {
     val json = col("json")

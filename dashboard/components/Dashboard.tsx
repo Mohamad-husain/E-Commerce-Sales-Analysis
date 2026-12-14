@@ -4,21 +4,22 @@ import { useMemo, useState } from "react";
 import { BenchmarkTable } from "./BenchmarkTable";
 import { Card, Placeholder } from "./Card";
 import { CountryCustomersChart } from "./CountryCustomersChart";
+import { DailySalesChart } from "./DailySalesChart";
 import { HourlySalesChart } from "./HourlySalesChart";
 import { KpiCards } from "./KpiCards";
 import { formatDay } from "@/lib/format";
 import { resolveKpis } from "@/lib/kpi";
 import { pivotCustomersByHour, salesByHour } from "@/lib/pivot";
-import type { BenchmarkRow, HourlyRow, PipelineMetrics } from "@/lib/types";
+import type { BenchmarkRow, DailyTotal, HourlyRow, PipelineMetrics } from "@/lib/types";
 import { useJson, type LoadState } from "@/lib/useJson";
 
 // Poll the hourly stream output shortly after each Spark micro-batch.
 const REFRESH_MS = 5_000;
 const MAX_COUNTRIES = 6;
 
-// Says where Total Sales and Top Country came from.
 const KPI_NOTES = {
-  stream: "Live totals from Spark hourly aggregates · refreshes every 5 seconds. Return amounts are tracked separately.",
+  batch: "Daily totals from Spark SQL; peak hour comes from hourly data.",
+  hourly: "Live totals from Spark hourly aggregates; returns are tracked separately.",
 };
 
 /** Turns a loading or error state into the matching placeholder message. */
@@ -39,13 +40,14 @@ export function Dashboard() {
   const day = chosenDay ?? (liveDay.status === "ok" ? liveDay.data : null) ?? dayList.at(-1) ?? null;
 
   const hourly = useJson<HourlyRow[]>(day ? `/api/hourly?day=${day}` : null, REFRESH_MS);
+  const daily = useJson<DailyTotal[]>(day ? `/api/daily?day=${day}` : null, REFRESH_MS);
   const benchmark = useJson<BenchmarkRow[]>("/api/benchmark", REFRESH_MS);
   const pipeline = useJson<PipelineMetrics[]>("/api/metrics", 5_000);
   const pipelineMetrics = pipeline.status === "ok" ? pipeline.data : [];
 
   const rows = useMemo(() => (hourly.status === "ok" ? hourly.data : []), [hourly]);
-  // Compute headline sales from the same streaming hourly rows as the charts.
-  const kpis = useMemo(() => resolveKpis(rows, null), [rows]);
+  const dailyRows = daily.status === "ok" ? daily.data : null;
+  const kpis = useMemo(() => resolveKpis(rows, dailyRows), [rows, dailyRows]);
   const sales = useMemo(() => salesByHour(rows), [rows]);
   const customers = useMemo(
     () => pivotCustomersByHour(rows, { excludeUK, maxCountries: MAX_COUNTRIES }),
@@ -92,6 +94,7 @@ export function Dashboard() {
         {statusMessage(pipeline) ?? (() => {
           const producer = pipelineMetrics.find((item) => item.component === "producer");
           const spark = pipelineMetrics.find((item) => item.component === "spark");
+          const triggerOverrun = spark?.schedulingDelayMs;
           const value = (n: number | undefined, suffix = "") => n === undefined ? "—" : `${n.toFixed(1)}${suffix}`;
           return !producer && !spark ? <Placeholder>Start the producer and Spark stream to see live metrics.</Placeholder> : (
             <div className="grid gap-4 md:grid-cols-2">
@@ -106,7 +109,7 @@ export function Dashboard() {
                 <p className="mt-2 text-slate-600">Input: {value(spark?.inputRowsPerSecond, " rows/s")} · processed: {value(spark?.processedRowsPerSecond, " rows/s")}</p>
                 <p className="text-slate-600">Batch: {spark?.batchId ?? "—"} · rows: {spark?.numInputRows ?? "—"} · execution: {spark?.executionDurationMs ?? "—"} ms</p>
                 <p className="text-slate-600">Total input rows this run: {spark?.totalInputRows ?? "—"}</p>
-                <p className="text-slate-600">Kafka backlog: {spark?.kafkaBacklog ?? "unavailable"} · scheduling delay: {spark?.schedulingDelayMs ?? "—"} ms · trigger: {spark?.triggerIntervalMs ?? "—"} ms</p>
+                <p className="text-slate-600">Kafka backlog: {spark?.kafkaBacklog ?? "unavailable"} · trigger overrun: {triggerOverrun ?? "—"} ms · trigger: {spark?.triggerIntervalMs ?? "—"} ms</p>
               </section>
             </div>
           );
@@ -115,12 +118,24 @@ export function Dashboard() {
 
       <KpiCards
         summary={kpis.summary}
-        note={kpis.summary ? KPI_NOTES.stream : undefined}
+        note={kpis.summary ? KPI_NOTES[kpis.source] : undefined}
       />
 
       <Card title="Hourly gross sales" subtitle={day ? `All countries · ${formatDay(day)}` : undefined}>
         {statusMessage(hourly) ??
           (sales.length === 0 ? <Placeholder>No sales on this day.</Placeholder> : <HourlySalesChart data={sales} />)}
+      </Card>
+
+      <Card
+        title="Daily Sales Analytics"
+        subtitle={`Spark SQL Batch Analytics · ${day ? formatDay(day) : "selected date"}`}
+      >
+        {statusMessage(daily) ??
+          (dailyRows?.length ? (
+            <DailySalesChart data={dailyRows} />
+          ) : (
+            <Placeholder>No daily analytics results are available for this date yet.</Placeholder>
+          ))}
       </Card>
 
       <Card
