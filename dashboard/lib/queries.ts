@@ -6,7 +6,6 @@ import type { BenchmarkRow, DailyTotal, HourlyRow, PipelineMetrics } from "./typ
 // Collection names agreed with the team (see BatchAnalytics.scala and mongo/init).
 const HOURLY = "hourly_sales";
 const BENCHMARK = "hll_benchmark";
-const DAILY = "daily_analytics"; // written by the Spark SQL batch job (BatchAnalytics)
 const METRICS = "pipeline_metrics";
 
 const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -71,15 +70,37 @@ export async function getHourly(day: Date): Promise<HourlyRow[]> {
   return docs.map(docToHourlyRow);
 }
 
-/** Spark SQL daily totals per country for one UTC day; empty when the batch has not covered it. */
+/** Current daily sales per country, rolled up from Spark's hourly streaming output. */
 export async function getDailyTotals(day: Date): Promise<DailyTotal[]> {
+  const { start, end } = dayRange(day);
   const db = await getDb();
   const docs = await db
-    .collection(DAILY)
-    // The batch job stores the day as a "yyyy-MM-dd" string.
-    .find({ Date: day.toISOString().slice(0, 10) }, { projection: { _id: 0, Country: 1, DailyTotalSales: 1 } })
+    .collection(HOURLY)
+    .aggregate<{
+      country: string;
+      dailyTotalSales: unknown;
+    }>([
+      { $match: { WindowStart: { $gte: start, $lt: end } } },
+      {
+        $group: {
+          _id: "$Country",
+          dailyTotalSales: { $sum: "$HourlyTotalSales" },
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          country: "$_id",
+          dailyTotalSales: 1,
+        },
+      },
+      { $sort: { dailyTotalSales: -1 } },
+    ])
     .toArray();
-  return docs.map((doc) => ({ country: String(doc.Country), dailyTotalSales: toNumber(doc.DailyTotalSales) }));
+  return docs.map((doc) => ({
+    country: String(doc.country),
+    dailyTotalSales: toNumber(doc.dailyTotalSales),
+  }));
 }
 
 /** HyperLogLog++ vs exact benchmark results, smallest dataset first. */

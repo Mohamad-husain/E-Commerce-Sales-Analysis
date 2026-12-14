@@ -4,7 +4,7 @@ import { Bar, BarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import { formatPounds, formatPoundsCompact } from "@/lib/format";
 import type { DailyTotal } from "@/lib/types";
 
-/** Daily Spark SQL sales totals, grouped by country. */
+/** Live daily sales rolled up from Spark's hourly streaming aggregates. */
 export function DailySalesChart({ data }: { data: DailyTotal[] }) {
   const sortedData = [...data].sort((left, right) => right.dailyTotalSales - left.dailyTotalSales);
 

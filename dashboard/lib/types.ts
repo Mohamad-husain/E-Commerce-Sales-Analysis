@@ -17,7 +17,7 @@ export interface HourlyRow {
   estimatedCustomers: number | null;
 }
 
-/** One country's total for one day, from the `daily_analytics` collection (Spark SQL batch). */
+/** One country's current daily total, rolled up from hourly streaming data. */
 export interface DailyTotal {
   country: string;
   dailyTotalSales: number;

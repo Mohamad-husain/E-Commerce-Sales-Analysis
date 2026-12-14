@@ -10,7 +10,7 @@ UCI Online Retail.xlsx -> Scala/Apache POI producer -> Kafka: retail-transaction
  -> BatchAnalytics/Spark SQL -> MongoDB daily_analytics -> Next.js dashboard
 ```
 
-Spark parses and cleans events, deduplicates stable event IDs while watermark state is retained, uses UTC one-hour country windows with a 10-minute watermark, and estimates distinct purchasing customers with `approx_count_distinct` (RSD 0.05). Its processing-time trigger defaults to 5 seconds and does not cap batches at 200 rows. Spark upserts the current hourly aggregates and their update time to MongoDB. The dashboard polls pipeline metrics and sales data every 5 seconds, follows the day most recently updated by Spark, and uses daily Spark SQL results when they match the hourly records. The hourly points are historical event-time hours from the workbook, not the computer's current clock hour.
+Spark parses and cleans events, deduplicates stable event IDs while watermark state is retained, uses UTC one-hour country windows with a 10-minute watermark, and estimates distinct purchasing customers with `approx_count_distinct` (RSD 0.05). Its processing-time trigger defaults to 5 seconds and does not cap batches at 200 rows. Spark upserts the current hourly aggregates and their update time to MongoDB. The dashboard polls pipeline metrics and sales data every 5 seconds, follows the day most recently updated by Spark, and rolls the selected day's current hourly aggregates into daily country totals on each poll. BatchAnalytics still persists and validates the full daily SQL results after ingestion. The hourly points are historical event-time hours from the workbook, not the computer's current clock hour.
 
 ### Sales definitions and limits
 
@@ -26,7 +26,7 @@ Spark parses and cleans events, deduplicates stable event IDs while watermark st
 - `BatchAnalytics.scala`: daily country sales, hourly-to-daily join and persisted-result validation.
 - `src/test/scala/`: standalone Scala tests and `BatchAnalyticsValidation`; these are compiled/run manually and are not included in the application JAR.
 - `HLLBenchmark.scala`, `PeakMemoryListener.scala`: repeated exact/HLL++ comparison and Spark task execution memory measurement.
-- `dashboard/`: Next.js UI and MongoDB-backed API routes for sales, customers, benchmarks and pipeline metrics.
+- `dashboard/`: Next.js UI and MongoDB-backed API routes for live hourly and daily sales, customers, benchmarks and pipeline metrics.
 - `docker-compose.yml`, `docker-compose.mongo.yml`, `mongo/init/01-indexes.js`: local Kafka/MongoDB setup and indexes.
 - `scripts/download-data.ps1`: downloads and extracts the workbook from the [UCI Online Retail dataset](https://archive.ics.uci.edu/dataset/352/online%2Bretail); the downloaded file is kept locally at `data/Online Retail.xlsx` and is not committed.
 - `data/Online Retail.xlsx`: local input workbook (541,909 invoice lines in the verified copy).

@@ -18,7 +18,7 @@ const REFRESH_MS = 5_000;
 const MAX_COUNTRIES = 6;
 
 const KPI_NOTES = {
-  batch: "Daily totals from Spark SQL; peak hour comes from hourly data.",
+  batch: "Daily totals from the live hourly rollup; peak hour comes from hourly data.",
   hourly: "Live totals from Spark hourly aggregates; returns are tracked separately.",
 };
 
@@ -128,7 +128,7 @@ export function Dashboard() {
 
       <Card
         title="Daily Sales Analytics"
-        subtitle={`Spark SQL Batch Analytics · ${day ? formatDay(day) : "selected date"}`}
+        subtitle={`Live rollup from Spark hourly aggregates · refreshes every 5 seconds${day ? ` · ${formatDay(day)}` : ""}`}
       >
         {statusMessage(daily) ??
           (dailyRows?.length ? (
