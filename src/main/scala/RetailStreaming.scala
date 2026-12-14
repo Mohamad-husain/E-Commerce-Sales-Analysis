@@ -1,8 +1,9 @@
 import java.nio.file.Files
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.functions.{col, concat, from_json, json_array_length, length, lit, nullif, trim, try_to_timestamp, upper}
-import org.apache.spark.sql.functions.{approx_count_distinct, count, sum, window}
+import org.apache.spark.sql.functions.{abs, approx_count_distinct, count, sum, when, window}
 import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType, TimestampType}
 
 object RetailStreaming {
@@ -17,7 +18,8 @@ object RetailStreaming {
     StructField("InvoiceDate", StringType, nullable = true),
     StructField("UnitPrice", DecimalType(18, 4), nullable = true),
     StructField("CustomerID", StringType, nullable = true),
-    StructField("Country", StringType, nullable = true)
+    StructField("Country", StringType, nullable = true),
+    StructField("EventId", StringType, nullable = true)
   ))
 
   def main(args: Array[String]): Unit = {
@@ -31,7 +33,7 @@ object RetailStreaming {
     try {
       val jsonMessages = spark.readStream
         .format("kafka")
-        .option("kafka.bootstrap.servers", "localhost:9092")
+        .option("kafka.bootstrap.servers", sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"))
         .option("subscribe", "retail-transactions")
         .option("startingOffsets", "earliest")
         .load()
@@ -39,7 +41,7 @@ object RetailStreaming {
 
       val transactions = parseTransactions(jsonMessages)
       val cleanSales = cleanTransactions(transactions)
-      val hourlySales = aggregateHourlySales(withEventTime(cleanSales))
+      val hourlySales = aggregateHourlySales(deduplicateTransactions(withEventTime(cleanSales)))
       hourlySales.printSchema()
 
       // Replay from the earliest offsets with a fresh checkpoint for this test.
@@ -50,6 +52,7 @@ object RetailStreaming {
         .option("numRows", "100")
         .option("truncate", "false")
         .option("checkpointLocation", checkpoint.toUri.toString)
+        .trigger(Trigger.ProcessingTime(sys.env.getOrElse("SPARK_TRIGGER_INTERVAL", "5 seconds")))
         .start()
 
       query.awaitTermination()
@@ -84,15 +87,21 @@ object RetailStreaming {
       .withColumn("Country", trim(col("Country")))
       .withColumn("InvoiceDate", trim(col("InvoiceDate")))
       .withColumn("CustomerID", nullif(trim(col("CustomerID")), lit("")))
+      .withColumn("EventId", trim(col("EventId")))
       .filter(
         length(col("InvoiceNo")) > 0 &&
+          length(col("EventId")) > 0 &&
           !upper(col("InvoiceNo")).startsWith("C") &&
-          col("Quantity") > 0 &&
+          col("Quantity") =!= 0 &&
           col("UnitPrice") > 0 &&
           length(col("Country")) > 0 &&
           length(col("InvoiceDate")) > 0
       )
-      .withColumn("TotalSales", col("Quantity") * col("UnitPrice"))
+      .withColumn("TotalSales", when(col("Quantity") > 0, col("Quantity") * col("UnitPrice"))
+        .otherwise(lit(0).cast(DecimalType(37, 8))))
+      .withColumn("ReturnAmount", when(col("Quantity") < 0, abs(col("Quantity")) * col("UnitPrice"))
+        .otherwise(lit(0).cast(DecimalType(37, 8))))
+      .withColumn("ReturnCount", when(col("Quantity") < 0, lit(1L)).otherwise(lit(0L)))
   }
 
   def withEventTime(cleanSales: DataFrame): DataFrame = {
@@ -101,19 +110,31 @@ object RetailStreaming {
       .filter(col("EventTime").isNotNull)
   }
 
-  def aggregateHourlySales(salesWithEventTime: DataFrame): DataFrame = {
+  /**
+   * Remove repeated source lines while their event-time state is retained.
+   * EventId is the stable XLSX worksheet row identity added by ExcelReader.
+   * The same event ID is also protected by the existing stream checkpoint.
+   */
+  def deduplicateTransactions(salesWithEventTime: DataFrame): DataFrame =
     salesWithEventTime
       .withWatermark("EventTime", watermarkDelay)
+      .dropDuplicates("EventId")
+
+  def aggregateHourlySales(salesWithEventTime: DataFrame): DataFrame = {
+    salesWithEventTime
       .groupBy(window(col("EventTime"), "1 hour").as("SalesHour"), col("Country"))
       .agg(
         sum(col("TotalSales")).as("HourlyTotalSales"),
+        sum(col("ReturnAmount")).as("HourlyReturnAmount"),
+        sum(col("ReturnCount")).as("ReturnCount"),
         count(lit(1)).as("TransactionCount"),
-        approx_count_distinct(col("CustomerID"), 0.05).as("EstimatedCustomers")
+        approx_count_distinct(when(col("Quantity") > 0, col("CustomerID")), 0.05).as("EstimatedCustomers")
       )
       .select(
         col("SalesHour.start").as("WindowStart"),
         col("SalesHour.end").as("WindowEnd"),
-        col("Country"), col("HourlyTotalSales"), col("TransactionCount"), col("EstimatedCustomers")
+        col("Country"), col("HourlyTotalSales"), col("HourlyReturnAmount"), col("ReturnCount"),
+        col("TransactionCount"), col("EstimatedCustomers")
       )
   }
 }

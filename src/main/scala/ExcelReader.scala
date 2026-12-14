@@ -12,6 +12,7 @@ import org.openxmlformats.schemas.spreadsheetml.x2006.main.WorkbookDocument
 import org.xml.sax.{Attributes, InputSource}
 
 import scala.collection.mutable
+import scala.util.control.NoStackTrace
 import scala.util.Try
 
 final case class RetailTransaction(
@@ -22,7 +23,8 @@ final case class RetailTransaction(
     invoiceDate: Option[LocalDateTime],
     unitPrice: Option[BigDecimal],
     customerID: Option[String],
-    country: Option[String]
+    country: Option[String],
+    eventId: Option[String] = None
 )
 
 object ExcelReader {
@@ -36,7 +38,14 @@ object ExcelReader {
   )
 
   /** Streams rows from the first worksheet; blank cells become None and rows are not filtered. */
-  def foreachRecord(path: String = DefaultPath)(onHeaders: Vector[String] => Unit)(consume: RetailTransaction => Unit): Unit = {
+  def foreachRecord(path: String = DefaultPath)(onHeaders: Vector[String] => Unit)(consume: RetailTransaction => Unit): Unit =
+    foreachRecordWhile(path)(onHeaders) { transaction =>
+      consume(transaction)
+      true
+    }
+
+  /** Streams worksheet rows and stops early when consume returns false. */
+  def foreachRecordWhile(path: String = DefaultPath)(onHeaders: Vector[String] => Unit)(consume: RetailTransaction => Boolean): Unit = {
     val file = new File(path)
     require(file.isFile, s"Excel file not found: ${file.getAbsolutePath}")
 
@@ -83,10 +92,23 @@ object ExcelReader {
         }
         val parser = XMLHelper.newXMLReader()
         parser.setContentHandler(handler)
-        parser.parse(new InputSource(sheet))
+        try parser.parse(new InputSource(sheet))
+        catch { case StopReading => () }
       } finally sheet.close()
     } finally pkg.close()
   }
+
+  /** Counts data rows without retaining them; used to report reliable remaining records. */
+  def countRecords(path: String = DefaultPath): Long = {
+    var count = 0L
+    foreachRecordWhile(path)(_ => ()) { _ =>
+      count += 1
+      true
+    }
+    count
+  }
+
+  private case object StopReading extends RuntimeException with NoStackTrace
 
   private def nonBlank(value: String): Option[String] = Option(value).filter(_.trim.nonEmpty)
 
@@ -99,7 +121,7 @@ object ExcelReader {
     }.getOrElse(throw new IllegalArgumentException(s"Unsupported InvoiceDate at row $rowNumber: '$v'"))
   }
 
-  private final class RowHandler(onHeaders: Vector[String] => Unit, consume: RetailTransaction => Unit)
+  private final class RowHandler(onHeaders: Vector[String] => Unit, consume: RetailTransaction => Boolean)
       extends XSSFSheetXMLHandler.SheetContentsHandler {
     private val row = mutable.Map.empty[Int, String]
     private var columns = Map.empty[String, Int]
@@ -124,11 +146,13 @@ object ExcelReader {
         readingHeaders = false
       } else {
         def value(name: String): String = row.getOrElse(columns(name.toLowerCase(Locale.ROOT)), "")
-        consume(RetailTransaction(
+        val continue = consume(RetailTransaction(
           nonBlank(value("InvoiceNo")), nonBlank(value("StockCode")), nonBlank(value("Description")),
           decimal(value("Quantity")), date(value("InvoiceDate"), rowNum + 1), decimal(value("UnitPrice")),
-          nonBlank(value("CustomerID")), nonBlank(value("Country"))
+          nonBlank(value("CustomerID")), nonBlank(value("Country")),
+          Some(s"uci-online-retail-v1:${rowNum + 1}")
         ))
+        if (!continue) throw StopReading
       }
     }
 

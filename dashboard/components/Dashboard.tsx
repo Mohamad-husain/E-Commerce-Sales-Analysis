@@ -9,18 +9,16 @@ import { KpiCards } from "./KpiCards";
 import { formatDay } from "@/lib/format";
 import { resolveKpis } from "@/lib/kpi";
 import { pivotCustomersByHour, salesByHour } from "@/lib/pivot";
-import type { BenchmarkRow, DailyTotal, HourlyRow } from "@/lib/types";
+import type { BenchmarkRow, HourlyRow, PipelineMetrics } from "@/lib/types";
 import { useJson, type LoadState } from "@/lib/useJson";
 
-// Match the Spark streaming trigger so each refresh can pick up its latest upserts.
-const REFRESH_MS = 30_000;
+// Poll the hourly stream output shortly after each Spark micro-batch.
+const REFRESH_MS = 5_000;
 const MAX_COUNTRIES = 6;
 
 // Says where Total Sales and Top Country came from.
 const KPI_NOTES = {
-  batch: "Total sales and top country from the Spark SQL daily analytics.",
-  missing: "Daily analytics for this day are not available yet. Total sales and top country are calculated from hourly data.",
-  stale: "Daily analytics for this day are out of date. Total sales and top country are calculated from hourly data.",
+  stream: "Live totals from Spark hourly aggregates · refreshes every 5 seconds. Return amounts are tracked separately.",
 };
 
 /** Turns a loading or error state into the matching placeholder message. */
@@ -32,24 +30,22 @@ function statusMessage(state: LoadState<unknown>) {
 
 export function Dashboard() {
   const days = useJson<string[]>("/api/days", REFRESH_MS);
+  const liveDay = useJson<string | null>("/api/live-day", REFRESH_MS);
   const [chosenDay, setChosenDay] = useState<string | null>(null);
   const [excludeUK, setExcludeUK] = useState(false);
 
-  // Until the user picks a day, show the latest day that has data.
+  // Follow the date Spark most recently updated unless the user picks a day.
   const dayList = days.status === "ok" ? days.data : [];
-  const day = chosenDay ?? dayList.at(-1) ?? null;
+  const day = chosenDay ?? (liveDay.status === "ok" ? liveDay.data : null) ?? dayList.at(-1) ?? null;
 
   const hourly = useJson<HourlyRow[]>(day ? `/api/hourly?day=${day}` : null, REFRESH_MS);
-  const daily = useJson<DailyTotal[]>(day ? `/api/daily?day=${day}` : null, REFRESH_MS);
   const benchmark = useJson<BenchmarkRow[]>("/api/benchmark", REFRESH_MS);
+  const pipeline = useJson<PipelineMetrics[]>("/api/metrics", 5_000);
+  const pipelineMetrics = pipeline.status === "ok" ? pipeline.data : [];
 
   const rows = useMemo(() => (hourly.status === "ok" ? hourly.data : []), [hourly]);
-  // Wait for the daily analytics request so the cards don't switch source on load.
-  // If it fails, the hourly totals are used instead.
-  const kpis = useMemo(
-    () => (daily.status === "loading" ? null : resolveKpis(rows, daily.status === "ok" ? daily.data : null)),
-    [rows, daily],
-  );
+  // Compute headline sales from the same streaming hourly rows as the charts.
+  const kpis = useMemo(() => resolveKpis(rows, null), [rows]);
   const sales = useMemo(() => salesByHour(rows), [rows]);
   const customers = useMemo(
     () => pivotCustomersByHour(rows, { excludeUK, maxCountries: MAX_COUNTRIES }),
@@ -65,7 +61,7 @@ export function Dashboard() {
           <p className="text-sm font-medium text-indigo-600">Team T18 · Big Data Engineering</p>
           <h1 className="text-2xl font-bold text-slate-900 sm:text-3xl">E-Commerce Sales Analysis</h1>
           <p className="mt-1 text-sm text-slate-500">
-            Hourly sales and HyperLogLog++ customer estimates from Kafka → Spark → MongoDB. Times are UTC.
+            Gross sales, with returns tracked separately, and HyperLogLog++ purchasing-customer estimates from Kafka → Spark → MongoDB. Times are UTC.
           </p>
         </div>
 
@@ -92,12 +88,37 @@ export function Dashboard() {
         <Placeholder>No hourly sales in MongoDB yet. Run the Spark job to load data.</Placeholder>
       )}
 
+      <Card title="Live pipeline status" subtitle="Producer and Spark telemetry · refreshed every 5 seconds">
+        {statusMessage(pipeline) ?? (() => {
+          const producer = pipelineMetrics.find((item) => item.component === "producer");
+          const spark = pipelineMetrics.find((item) => item.component === "spark");
+          const value = (n: number | undefined, suffix = "") => n === undefined ? "—" : `${n.toFixed(1)}${suffix}`;
+          return !producer && !spark ? <Placeholder>Start the producer and Spark stream to see live metrics.</Placeholder> : (
+            <div className="grid gap-4 md:grid-cols-2">
+              <section className="rounded-lg border border-slate-200 p-4 text-sm">
+                <h2 className="font-semibold text-slate-900">Producer · {producer?.status ?? "not started"}</h2>
+                <p className="mt-2 text-slate-600">Acknowledged rate: {value(producer?.actualRecordsPerSecond, " records/s")} · target: {producer?.targetRecordsPerSecond ?? "—"} records/s</p>
+                <p className="text-slate-600">Acknowledged: {producer?.acknowledged ?? "—"} · attempted: {producer?.attempted ?? "—"} · failed: {producer?.failed ?? "—"}</p>
+                <p className="text-slate-600">Remaining: {producer?.remaining ?? "—"} · elapsed: {value(producer?.elapsedSeconds, " s")}</p>
+              </section>
+              <section className="rounded-lg border border-slate-200 p-4 text-sm">
+                <h2 className="font-semibold text-slate-900">Spark · {spark?.status ?? "not started"}</h2>
+                <p className="mt-2 text-slate-600">Input: {value(spark?.inputRowsPerSecond, " rows/s")} · processed: {value(spark?.processedRowsPerSecond, " rows/s")}</p>
+                <p className="text-slate-600">Batch: {spark?.batchId ?? "—"} · rows: {spark?.numInputRows ?? "—"} · execution: {spark?.executionDurationMs ?? "—"} ms</p>
+                <p className="text-slate-600">Total input rows this run: {spark?.totalInputRows ?? "—"}</p>
+                <p className="text-slate-600">Kafka backlog: {spark?.kafkaBacklog ?? "unavailable"} · scheduling delay: {spark?.schedulingDelayMs ?? "—"} ms · trigger: {spark?.triggerIntervalMs ?? "—"} ms</p>
+              </section>
+            </div>
+          );
+        })()}
+      </Card>
+
       <KpiCards
-        summary={kpis?.summary ?? null}
-        note={kpis?.summary ? KPI_NOTES[kpis.source === "batch" ? "batch" : (kpis.reason ?? "missing")] : undefined}
+        summary={kpis.summary}
+        note={kpis.summary ? KPI_NOTES.stream : undefined}
       />
 
-      <Card title="Hourly sales" subtitle={day ? `All countries · ${formatDay(day)}` : undefined}>
+      <Card title="Hourly gross sales" subtitle={day ? `All countries · ${formatDay(day)}` : undefined}>
         {statusMessage(hourly) ??
           (sales.length === 0 ? <Placeholder>No sales on this day.</Placeholder> : <HourlySalesChart data={sales} />)}
       </Card>
@@ -125,7 +146,7 @@ export function Dashboard() {
           ))}
       </Card>
 
-      <Card title="HyperLogLog++ vs exact count" subtitle="Relative error, peak execution memory and runtime">
+      <Card title="HyperLogLog++ vs exact count" subtitle="Error and average runtime over repeated runs; memory is peak Spark task execution memory, not total JVM memory">
         {statusMessage(benchmark) ??
           (benchmark.status === "ok" && benchmark.data.length > 0 ? (
             <BenchmarkTable rows={benchmark.data} />

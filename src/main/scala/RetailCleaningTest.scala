@@ -50,10 +50,12 @@ object RetailCleaningTest {
       val clean = RetailStreaming.cleanTransactions(parsed)
       val result = clean.collect().toSeq
       val invoiceNumbers = result.map(_.getAs[String]("InvoiceNo")).sorted
-      val expected = Seq("1001", "null-customer", "empty-customer", "blank-customer",
+      val expected = Seq("1001", "negative-quantity", "null-customer", "empty-customer", "blank-customer",
         "missing-customer", "null-description", "empty-description", "duplicate", "duplicate")
       require(invoiceNumbers == expected.sorted, s"Unexpected invoices: ${invoiceNumbers.mkString(", ")}")
-      require(clean.columns.toSeq == parsed.columns.toSeq :+ "TotalSales", "The original eight columns must be retained")
+      require(clean.columns.toSeq.take(parsed.columns.length) == parsed.columns.toSeq &&
+        clean.columns.contains("TotalSales") && clean.columns.contains("ReturnAmount") && clean.columns.contains("ReturnCount"),
+        "Cleaned rows must retain source columns and expose sales and return measures")
       require(clean.schema("CustomerID").dataType == StringType, "CustomerID must remain a string")
       require(clean.schema("InvoiceDate").dataType == StringType, "InvoiceDate must remain a string")
       require(clean.schema("TotalSales").dataType == DecimalType(37, 8), "Unexpected TotalSales precision")
@@ -69,11 +71,19 @@ object RetailCleaningTest {
       }
       require(byInvoice("null-description").getAs[String]("Description") == null)
       require(byInvoice("empty-description").getAs[String]("Description") == "")
+      require(result.count(_.getAs[String]("InvoiceNo") == "C001") == 0 &&
+        result.count(_.getAs[String]("InvoiceNo").toLowerCase.startsWith("zero-quantity")) == 0,
+        "Cancellations and zero-quantity rows must not contribute to sales")
+      val returned = byInvoice("negative-quantity")
+      require(returned.getAs[java.math.BigDecimal]("TotalSales").compareTo(java.math.BigDecimal.ZERO) == 0)
+      require(returned.getAs[java.math.BigDecimal]("ReturnAmount").toPlainString == "1.25000000" &&
+        returned.getAs[Long]("ReturnCount") == 1L, "Negative quantity must be tracked separately as a return")
       require(result.filter(_.getAs[String]("InvoiceNo") == "duplicate").distinct.size == 1,
         "Both copies must have identical values")
       result.foreach { row =>
-        val expectedTotal = row.getAs[java.math.BigDecimal]("Quantity")
-          .multiply(row.getAs[java.math.BigDecimal]("UnitPrice"))
+        val quantity = row.getAs[java.math.BigDecimal]("Quantity")
+        val expectedTotal = if (quantity.signum() > 0) quantity.multiply(row.getAs[java.math.BigDecimal]("UnitPrice"))
+          else java.math.BigDecimal.ZERO
         require(row.getAs[java.math.BigDecimal]("TotalSales").compareTo(expectedTotal) == 0)
       }
 
@@ -96,5 +106,5 @@ object RetailCleaningTest {
       invoiceDate: String = " 2010-12-01T08:26:00 ",
       description: String = "\"Example\""
   ): String =
-    s"""{"InvoiceNo":"$invoice","StockCode":"A1","Description":$description,"Quantity":$quantity,"InvoiceDate":"$invoiceDate","UnitPrice":$unitPrice,"CustomerID":$customerId,"Country":"$country"}"""
+    s"""{"InvoiceNo":"$invoice","StockCode":"A1","Description":$description,"Quantity":$quantity,"InvoiceDate":"$invoiceDate","UnitPrice":$unitPrice,"CustomerID":$customerId,"Country":"$country","EventId":"$invoice"}"""
 }

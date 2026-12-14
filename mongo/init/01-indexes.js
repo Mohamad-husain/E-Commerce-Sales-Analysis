@@ -25,13 +25,24 @@ retail.hourly_sales.createIndex(
   { unique: true, name: "uniq_window_country" }
 );
 
+// Daily country totals written by BatchAnalytics and read by the dashboard.
+ensureCollection("daily_analytics");
+retail.daily_analytics.createIndex(
+  { Country: 1, Date: 1 },
+  { unique: true, name: "uniq_country_date" }
+);
+
 // HyperLogLog++ vs exact countDistinct benchmark results, one row per dataset size.
-// Fields: Dataset, Records, ExactTimeMs, HllTimeMs, ExactPeakMemoryMB,
-//         HllPeakMemoryMB, MeanRelativeErrorPct.
+// Fields include per-run timing arrays, averages/ranges, estimated/exact grouped
+// counts, maximum Spark task execution memory, and relative error statistics.
 ensureCollection("hll_benchmark");
 retail.hll_benchmark.createIndex(
   { Dataset: 1 },
   { unique: true, name: "uniq_dataset" }
 );
+
+// Latest producer/Spark progress snapshots; each writer replaces its own _id.
+ensureCollection("pipeline_metrics");
+retail.pipeline_metrics.createIndex({ component: 1 }, { unique: true, name: "uniq_metrics_component" });
 
 print("retail: collections and unique indexes created");

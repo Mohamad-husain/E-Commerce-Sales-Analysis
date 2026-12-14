@@ -3,13 +3,37 @@ import java.nio.file.Files
 import java.sql.Timestamp
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.functions.{approx_count_distinct, col, countDistinct, window}
+import org.apache.spark.sql.functions.{approx_count_distinct, col, countDistinct, when, window}
 
 object HLLBenchmark {
   private val RelativeStandardDeviation = 0.05
   private val SampleSizes = Seq(10000, 50000, 100000)
+  private val WarmupRuns = 1
+  private val MeasuredRuns = 3
 
   private final case class CountResult(rows: Array[Row], elapsedNanos: Long, peakExecutionMemory: Long)
+  private final case class BenchmarkResult(
+      Dataset: String,
+      Records: Long,
+      ExactCountTotal: Double,
+      HllCountTotal: Double,
+      ExactTimeMs: Double,
+      HllTimeMs: Double,
+      ExactTimeMinMs: Double,
+      ExactTimeMaxMs: Double,
+      HllTimeMinMs: Double,
+      HllTimeMaxMs: Double,
+      ExactPeakMemoryMB: Double,
+      HllPeakMemoryMB: Double,
+      MeanRelativeErrorPct: Double,
+      MinRelativeErrorPct: Double,
+      MaxRelativeErrorPct: Double,
+      ExactRunTimesMs: Seq[Double],
+      HllRunTimesMs: Seq[Double],
+      BenchmarkRuns: Int,
+      WarmupRuns: Int,
+      MemoryMetric: String
+  )
 
   def main(args: Array[String]): Unit = {
     val path = args.headOption.getOrElse(ExcelReader.DefaultPath)
@@ -67,7 +91,7 @@ object HLLBenchmark {
   def exactCount(salesWithEventTime: DataFrame): DataFrame = {
     salesWithEventTime
       .groupBy(window(col("EventTime"), "1 hour").as("SalesHour"), col("Country"))
-      .agg(countDistinct(col("CustomerID")).as("ExactCustomerCount"))
+      .agg(countDistinct(when(col("Quantity") > 0, col("CustomerID"))).as("ExactCustomerCount"))
       .select(
         col("SalesHour.start").as("WindowStart"),
         col("SalesHour.end").as("WindowEnd"),
@@ -80,7 +104,7 @@ object HLLBenchmark {
     salesWithEventTime
       .groupBy(window(col("EventTime"), "1 hour").as("SalesHour"), col("Country"))
       .agg(
-        approx_count_distinct(col("CustomerID"), RelativeStandardDeviation).as("ApproxCustomerCount")
+        approx_count_distinct(when(col("Quantity") > 0, col("CustomerID")), RelativeStandardDeviation).as("ApproxCustomerCount")
       )
       .select(
         col("SalesHour.start").as("WindowStart"),
@@ -97,42 +121,55 @@ object HLLBenchmark {
       spark: SparkSession,
       listener: PeakExecutionMemoryListener
   ): Unit = {
-    val exact = measureCount(exactCount(sales), s"hll-$label-exact", spark, listener)
-    val approximate = measureCount(approximateCount(sales), s"hll-$label-approximate", spark, listener)
-
-    val approximateByGroup = approximate.rows.map { row =>
-      val key = (
-        row.getAs[Timestamp]("WindowStart"),
-        row.getAs[Timestamp]("WindowEnd"),
-        row.getAs[String]("Country")
-      )
-      key -> row.getAs[Long]("ApproxCustomerCount")
-    }.toMap
-
-    val relativeErrors = exact.rows.flatMap { row =>
-      val exactValue = row.getAs[Long]("ExactCustomerCount")
-      if (exactValue == 0L) {
-        None
+    // Warm both plans once so class loading/JIT startup is excluded from timed runs.
+    measureCount(exactCount(sales), s"hll-$label-exact-warmup", spark, listener)
+    measureCount(approximateCount(sales), s"hll-$label-approximate-warmup", spark, listener)
+    val exactRuns = Vector.newBuilder[CountResult]
+    val approximateRuns = Vector.newBuilder[CountResult]
+    (0 until MeasuredRuns).foreach { run =>
+      // Alternate order to reduce systematic first/second-method bias.
+      if (run % 2 == 0) {
+        exactRuns += measureCount(exactCount(sales), s"hll-$label-exact-$run", spark, listener)
+        approximateRuns += measureCount(approximateCount(sales), s"hll-$label-approximate-$run", spark, listener)
       } else {
-        val key = (
-          row.getAs[Timestamp]("WindowStart"),
-          row.getAs[Timestamp]("WindowEnd"),
-          row.getAs[String]("Country")
-        )
-        val approximateValue = approximateByGroup(key)
-        Some(math.abs(approximateValue - exactValue).toDouble / exactValue)
+        approximateRuns += measureCount(approximateCount(sales), s"hll-$label-approximate-$run", spark, listener)
+        exactRuns += measureCount(exactCount(sales), s"hll-$label-exact-$run", spark, listener)
       }
     }
-
-    val meanError = if (relativeErrors.isEmpty) None else Some(relativeErrors.sum / relativeErrors.length * 100.0)
-    val exactMillis = exact.elapsedNanos / 1000000.0
-    val approximateMillis = approximate.elapsedNanos / 1000000.0
-    val exactPeakMegabytes = exact.peakExecutionMemory / (1024.0 * 1024.0)
-    val approximatePeakMegabytes = approximate.peakExecutionMemory / (1024.0 * 1024.0)
+    val measuredExact = exactRuns.result()
+    val measuredApproximate = approximateRuns.result()
+    val errors = measuredExact.zip(measuredApproximate).map { case (exact, approximate) =>
+      val approximateByGroup = approximate.rows.map { row =>
+        val key = (row.getAs[Timestamp]("WindowStart"), row.getAs[Timestamp]("WindowEnd"), row.getAs[String]("Country"))
+        key -> row.getAs[Long]("ApproxCustomerCount")
+      }.toMap
+      val relativeErrors = exact.rows.flatMap { row =>
+        val exactValue = row.getAs[Long]("ExactCustomerCount")
+        if (exactValue == 0L) None
+        else {
+          val key = (row.getAs[Timestamp]("WindowStart"), row.getAs[Timestamp]("WindowEnd"), row.getAs[String]("Country"))
+          Some(math.abs(approximateByGroup(key) - exactValue).toDouble / exactValue)
+        }
+      }
+      if (relativeErrors.isEmpty) 0.0 else relativeErrors.sum / relativeErrors.length * 100.0
+    }
+    def millis(result: CountResult): Double = result.elapsedNanos / 1000000.0
+    def average(values: Seq[Double]): Double = values.sum / values.size
+    def peakMemory(values: Seq[CountResult]): Double = values.map(_.peakExecutionMemory).max / (1024.0 * 1024.0)
+    val exactTimes = measuredExact.map(millis)
+    val approximateTimes = measuredApproximate.map(millis)
+    val exactCounts = measuredExact.map(_.rows.map(_.getAs[Long]("ExactCustomerCount")).sum.toDouble)
+    val approximateCounts = measuredApproximate.map(_.rows.map(_.getAs[Long]("ApproxCustomerCount")).sum.toDouble)
+    val benchmark = BenchmarkResult(
+      label, recordCount, average(exactCounts), average(approximateCounts),
+      average(exactTimes), average(approximateTimes), exactTimes.min, exactTimes.max,
+      approximateTimes.min, approximateTimes.max, peakMemory(measuredExact), peakMemory(measuredApproximate),
+      average(errors), errors.min, errors.max, exactTimes, approximateTimes, MeasuredRuns, WarmupRuns,
+      "max Spark TaskMetrics.peakExecutionMemory across tasks and measured runs; not JVM/process memory"
+    )
 
     import spark.implicits._
-    Seq((label, recordCount, exactMillis, approximateMillis, exactPeakMegabytes, approximatePeakMegabytes, meanError))
-      .toDF("Dataset", "Records", "ExactTimeMs", "HllTimeMs", "ExactPeakMemoryMB", "HllPeakMemoryMB", "MeanRelativeErrorPct")
+    Seq(benchmark).toDF()
       .write
       .format("mongodb")
       .mode("append")

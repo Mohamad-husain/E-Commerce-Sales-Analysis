@@ -28,7 +28,8 @@ object RetailRecoveryTest {
       def startQuery(): StreamingQuery = {
         val inputRows = spark.readStream.text(input.toUri.toString).toDF("json")
         val transactions = RetailStreaming.parseTransactions(inputRows)
-        val sales = RetailStreaming.withEventTime(RetailStreaming.cleanTransactions(transactions))
+        val sales = RetailStreaming.deduplicateTransactions(
+          RetailStreaming.withEventTime(RetailStreaming.cleanTransactions(transactions)))
         RetailStreaming.aggregateHourlySales(sales).writeStream
           .format("parquet")
           .outputMode("append")
@@ -52,14 +53,15 @@ object RetailRecoveryTest {
       addFile("first.jsonl",
         sale("one", "07:45:00", "United Kingdom", "2", "4"),
         sale("two", "08:05:00", "United Kingdom", "2", "1.25"),
+        sale("two", "08:05:00", "United Kingdom", "2", "1.25"),
         sale("three", "08:20:00", "France", "3", "0.30"),
         sale("four", "08:55:00", "United Kingdom", "1.2345", "0.6789"))
 
       val first = startQuery()
       val lastCommittedBatch = try {
         first.processAllAvailable()
-        require(first.recentProgress.map(_.numInputRows).sum == 4)
-        require(first.lastProgress.stateOperators.map(_.numRowsTotal).sum == 2,
+        require(first.recentProgress.map(_.numInputRows).sum == 5)
+        require(first.lastProgress.stateOperators.exists(_.numRowsTotal == 2),
           "Two open country groups must be in the state store before restarting")
         first.lastProgress.batchId
       } finally first.stop()
@@ -74,12 +76,13 @@ object RetailRecoveryTest {
         require(resumed.id == first.id && resumed.runId != first.runId,
           "Expected a new run of the query identified by the same checkpoint")
         addFile("second.jsonl",
+          sale("four", "08:55:00", "United Kingdom", "1.2345", "0.6789"),
           sale("five", "08:50:00", "United Kingdom", "1", "0.20"),
           sale("six", "09:11:00", "United Kingdom", "1", "1.50"))
         resumed.processAllAvailable()
         val dataBatches = resumed.recentProgress.filter(_.numInputRows > 0)
-        require(dataBatches.map(_.numInputRows).sum == 2 && dataBatches.forall(_.batchId > lastCommittedBatch),
-          "The restarted query must read only new rows from the new file")
+        require(dataBatches.map(_.numInputRows).sum == 3 && dataBatches.forall(_.batchId > lastCommittedBatch),
+          "The restarted query must read the new file and preserve checkpoint progress")
       } finally resumed.stop()
 
       val expected = Set(firstResult, (hour08, "France", "0.90000000", 1L),
@@ -90,10 +93,10 @@ object RetailRecoveryTest {
       require(Files.isDirectory(output.resolve("_spark_metadata")), "Parquet sink commit log is missing")
 
       spark.read.parquet(output.toUri.toString).orderBy("WindowStart", "Country").show(truncate = false)
-      println("Retail recovery checks passed: 4 initial rows, 2 new rows, 3 unique finalized groups")
+      println("Retail recovery/dedup checks passed: 5 initial rows, 3 restart rows (including replay), 3 unique finalized groups")
     } finally spark.stop()
   }
 
   private def sale(invoice: String, time: String, country: String, quantity: String, price: String): String =
-    s"""{"InvoiceNo":"$invoice","StockCode":"A1","Description":null,"Quantity":$quantity,"InvoiceDate":"2010-12-01T$time","UnitPrice":$price,"CustomerID":null,"Country":"$country"}"""
+    s"""{"InvoiceNo":"$invoice","StockCode":"A1","Description":null,"Quantity":$quantity,"InvoiceDate":"2010-12-01T$time","UnitPrice":$price,"CustomerID":null,"Country":"$country","EventId":"$invoice"}"""
 }

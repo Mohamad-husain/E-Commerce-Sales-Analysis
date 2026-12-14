@@ -81,6 +81,6 @@ object RetailEventTimeTest {
   private def sale(invoice: String, date: Option[String], quantity: String = "1.2345",
       country: String = " United Kingdom "): String = {
     val invoiceDate = date.map(value => s"\"$value\"").getOrElse("null")
-    s"""{"InvoiceNo":"$invoice","StockCode":"A1","Description":null,"Quantity":$quantity,"InvoiceDate":$invoiceDate,"UnitPrice":0.6789,"CustomerID":" 00042 ","Country":"$country"}"""
+    s"""{"InvoiceNo":"$invoice","StockCode":"A1","Description":null,"Quantity":$quantity,"InvoiceDate":$invoiceDate,"UnitPrice":0.6789,"CustomerID":" 00042 ","Country":"$country","EventId":"$invoice"}"""
   }
 }

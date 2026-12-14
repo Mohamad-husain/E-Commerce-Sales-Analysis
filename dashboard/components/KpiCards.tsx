@@ -4,7 +4,7 @@ import type { Summary } from "@/lib/types";
 /** The three headline numbers for the selected day. "—" means no data yet. */
 export function KpiCards({ summary, note }: { summary: Summary | null; note?: string }) {
   const items = [
-    { label: "Total sales", value: summary ? formatPounds(summary.totalSales) : "—" },
+    { label: "Gross sales", value: summary ? formatPounds(summary.totalSales) : "—" },
     { label: "Peak hour (UTC)", value: summary?.peakHour ?? "—" },
     { label: "Top country", value: summary?.topCountry ?? "—" },
   ];

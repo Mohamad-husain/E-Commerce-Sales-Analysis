@@ -3,7 +3,7 @@
 import { CartesianGrid, Line, LineChart, ReferenceDot, Tooltip, XAxis, YAxis } from "recharts";
 import { formatPounds, formatPoundsCompact } from "@/lib/format";
 
-/** Total sales per hour for one day, with the peak hour highlighted. */
+/** Gross sales per hour for one day, with the peak hour highlighted. */
 export function HourlySalesChart({ data }: { data: { hour: string; sales: number }[] }) {
   const peak = data.reduce<{ hour: string; sales: number } | null>(
     (best, point) => (best === null || point.sales > best.sales ? point : best),
@@ -16,7 +16,7 @@ export function HourlySalesChart({ data }: { data: { hour: string; sales: number
       responsive
       style={{ width: "100%", height: 288 }}
       margin={{ top: 16, right: 16, bottom: 0, left: 0 }}
-      title="Total sales per hour"
+      title="Gross sales per hour"
     >
       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
       <XAxis dataKey="hour" tick={{ fontSize: 12, fill: "#64748b" }} tickLine={false} />

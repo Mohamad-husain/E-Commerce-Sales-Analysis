@@ -1,12 +1,13 @@
 import { MongoNetworkError, MongoServerSelectionError } from "mongodb";
 import { getDb } from "./mongo";
 import { docToHourlyRow, toNumber } from "./transform";
-import type { BenchmarkRow, DailyTotal, HourlyRow } from "./types";
+import type { BenchmarkRow, DailyTotal, HourlyRow, PipelineMetrics } from "./types";
 
 // Collection names agreed with the team (see BatchAnalytics.scala and mongo/init).
 const HOURLY = "hourly_sales";
 const BENCHMARK = "hll_benchmark";
 const DAILY = "daily_analytics"; // written by the Spark SQL batch job (BatchAnalytics)
+const METRICS = "pipeline_metrics";
 
 const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -46,6 +47,18 @@ export async function getDays(): Promise<string[]> {
   return rows.map((row) => row._id);
 }
 
+/** UTC day whose hourly aggregate was most recently updated by the stream. */
+export async function getLiveDay(): Promise<string | null> {
+  const db = await getDb();
+  const row = await db.collection(HOURLY)
+    .find({ UpdatedAt: { $exists: true } }, { projection: { WindowStart: 1, _id: 0 } })
+    .sort({ UpdatedAt: -1 })
+    .limit(1)
+    .next();
+  if (!row?.WindowStart) return null;
+  return new Date(row.WindowStart).toISOString().slice(0, 10);
+}
+
 /** Hourly sales per country for one UTC day, ordered by hour then country. */
 export async function getHourly(day: Date): Promise<HourlyRow[]> {
   const { start, end } = dayRange(day);
@@ -80,13 +93,35 @@ export async function getBenchmark(): Promise<BenchmarkRow[]> {
   return docs.map((doc) => ({
     dataset: String(doc.Dataset),
     records: toNumber(doc.Records),
+    exactCountTotal: doc.ExactCountTotal === undefined ? undefined : toNumber(doc.ExactCountTotal),
+    hllCountTotal: doc.HllCountTotal === undefined ? undefined : toNumber(doc.HllCountTotal),
     exactTimeMs: toNumber(doc.ExactTimeMs),
     hllTimeMs: toNumber(doc.HllTimeMs),
+    exactTimeMinMs: doc.ExactTimeMinMs === undefined ? undefined : toNumber(doc.ExactTimeMinMs),
+    exactTimeMaxMs: doc.ExactTimeMaxMs === undefined ? undefined : toNumber(doc.ExactTimeMaxMs),
+    hllTimeMinMs: doc.HllTimeMinMs === undefined ? undefined : toNumber(doc.HllTimeMinMs),
+    hllTimeMaxMs: doc.HllTimeMaxMs === undefined ? undefined : toNumber(doc.HllTimeMaxMs),
     exactPeakMemoryMB: toNumber(doc.ExactPeakMemoryMB),
     hllPeakMemoryMB: toNumber(doc.HllPeakMemoryMB),
+    benchmarkRuns: doc.BenchmarkRuns === undefined ? undefined : toNumber(doc.BenchmarkRuns),
     meanRelativeErrorPct:
       doc.MeanRelativeErrorPct === null || doc.MeanRelativeErrorPct === undefined
         ? null
         : toNumber(doc.MeanRelativeErrorPct),
   }));
+}
+
+/** Latest real producer and Spark telemetry, if those processes have started. */
+export async function getPipelineMetrics(): Promise<PipelineMetrics[]> {
+  const db = await getDb();
+  const docs = await db.collection(METRICS).find({}, { projection: { _id: 0 } }).toArray();
+  const now = Date.now();
+  return docs.map((doc) => ({
+    ...doc,
+    component: String(doc.component) as PipelineMetrics["component"],
+    status: String(doc.status === "running" && doc.updatedAt instanceof Date && now - doc.updatedAt.getTime() > 30_000
+      ? "stale" : doc.status ?? "unknown"),
+    updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt.toISOString() : undefined,
+    kafkaBacklog: doc.kafkaBacklog === null || doc.kafkaBacklog === undefined ? null : toNumber(doc.kafkaBacklog),
+  })) as PipelineMetrics[];
 }

@@ -27,11 +27,18 @@ export interface DailyTotal {
 export interface BenchmarkRow {
   dataset: string;
   records: number;
+  exactCountTotal?: number;
+  hllCountTotal?: number;
   exactTimeMs: number;
   hllTimeMs: number;
+  exactTimeMinMs?: number;
+  exactTimeMaxMs?: number;
+  hllTimeMinMs?: number;
+  hllTimeMaxMs?: number;
   exactPeakMemoryMB: number;
   hllPeakMemoryMB: number;
   meanRelativeErrorPct: number | null;
+  benchmarkRuns?: number;
 }
 
 /** Numbers shown in the KPI cards for the selected day. */
@@ -41,4 +48,30 @@ export interface Summary {
   peakHour: string | null;
   /** Country with the highest sales. */
   topCountry: string | null;
+}
+
+/** Live pipeline telemetry written by the Scala producer and Spark listener. */
+export interface PipelineMetrics {
+  component: "producer" | "spark";
+  status: string;
+  updatedAt?: string;
+  targetRecordsPerSecond?: number;
+  actualRecordsPerSecond?: number;
+  averageAcknowledgedRecordsPerSecond?: number;
+  attempted?: number;
+  acknowledged?: number;
+  failed?: number;
+  totalRecords?: number;
+  remaining?: number;
+  elapsedSeconds?: number;
+  batchId?: number;
+  numInputRows?: number;
+  totalInputRows?: number;
+  inputRowsPerSecond?: number;
+  processedRowsPerSecond?: number;
+  executionDurationMs?: number;
+  schedulingDelayMs?: number;
+  triggerIntervalMs?: number;
+  kafkaBacklog?: number | null;
+  backlogStatus?: string;
 }
