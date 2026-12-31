@@ -1,219 +1,398 @@
 # E-Commerce Sales Analysis
 
-Team T18 Big Data Engineering project. The application replays the UCI Online Retail workbook as JSON transaction events, aggregates them with Spark Structured Streaming, stores results in MongoDB, runs daily Spark SQL analytics, and displays actual stored results in a Next.js dashboard.
+**Big Data Engineering Project | Team T18**
+
+An end-to-end retail analytics pipeline that replays real transaction data, processes it with Apache Spark Structured Streaming, persists hourly and daily aggregates in MongoDB, and visualizes the results through a live Next.js dashboard.
+
+The project uses the [UCI Online Retail dataset](https://archive.ics.uci.edu/dataset/352/online%2Bretail), containing **541,909 invoice lines** in the verified workbook.
+
+## Features
+
+- Replay Excel transaction records as JSON events through Apache Kafka.
+- Clean, validate, and deduplicate transaction events using Spark Structured Streaming.
+- Aggregate gross sales, returns, and estimated distinct purchasing customers by country and UTC event-time hour.
+- Persist hourly aggregates in MongoDB and compute daily country analytics using Spark SQL.
+- Monitor live sales, customer counts, and pipeline metrics through a Next.js dashboard.
+- Compare exact distinct counts with HyperLogLog++ (HLL++) in terms of runtime, memory, and estimation error.
+- Support checkpoint-based recovery and isolated demonstration runs.
 
 ## Architecture
 
-```text
-UCI Online Retail.xlsx -> Scala/Apache POI producer -> Kafka: retail-transactions
- -> Spark Structured Streaming -> MongoDB hourly_sales
- -> BatchAnalytics/Spark SQL -> MongoDB daily_analytics -> Next.js dashboard
+```mermaid
+flowchart TD
+    A["UCI Online Retail<br/>Excel Workbook"] --> B["Scala Producer<br/>Apache POI"]
+    B -->|"JSON Events"| C["Apache Kafka"]
+    C --> D["Spark Structured Streaming"]
+    D --> E["MongoDB<br/>hourly_sales"]
+    E --> F["Spark SQL<br/>BatchAnalytics"]
+    F --> G["MongoDB<br/>daily_analytics"]
+    E --> H["Next.js Dashboard"]
+    G --> H
+    D --> I["MongoDB<br/>pipeline_metrics"]
+    B --> I
+    I --> H
 ```
 
-Spark parses and cleans events, deduplicates stable event IDs while watermark state is retained, uses UTC one-hour country windows with a 10-minute watermark, and estimates distinct purchasing customers with `approx_count_distinct` (RSD 0.05). Its processing-time trigger defaults to 5 seconds and does not cap batches at 200 rows. Spark upserts the current hourly aggregates and their update time to MongoDB. The dashboard polls pipeline metrics and sales data every 5 seconds, follows the day most recently updated by Spark, and rolls the selected day's current hourly aggregates into daily country totals on each poll. BatchAnalytics still persists and validates the full daily SQL results after ingestion. The hourly points are historical event-time hours from the workbook, not the computer's current clock hour.
-
-### Sales definitions and limits
-
-- Invoice numbers beginning with `C` (case-insensitive) are treated as cancellations and excluded.
-- Positive `Quantity * UnitPrice` contributes to **gross sales**. A valid negative-quantity line with a positive price is separately represented by return amount/count; it does not reduce gross sales or purchasing customer counts. Zero quantity and invalid/nonpositive prices are rejected. Net sales are not claimed because the dataset does not reliably link a return to its original sale.
-- In the verified workbook, 9,288 negative-quantity rows were canceled invoices; the other 1,336 negative-quantity rows had missing/nonpositive prices. Valid priced returns therefore totaled zero.
-- Event IDs are deterministic workbook row IDs. Spark's event-ID deduplication is bounded by watermark state, and Kafka idempotence only covers producer-session retries. A new checkpoint or replay outside retained dedup state is not guaranteed to be suppressed. Mongo writes replace/upsert logical hourly keys; this is not an end-to-end exactly-once guarantee.
-
-## Components
-
-- `src/main/scala/Producer.scala`, `ExcelReader.scala`: incremental XLSX reading, JSON serialization, Kafka delivery callbacks, rate limiting, progress metrics.
-- `RetailStreaming.scala`, `MongoHourlySales.scala`: shared streaming transformations and the Kafka Structured Streaming entry point, with validation, event-time windows, HLL++, checkpointing and MongoDB hourly upserts.
-- `BatchAnalytics.scala`: daily country sales, hourly-to-daily join and persisted-result validation.
-- `src/test/scala/`: standalone Scala tests and `BatchAnalyticsValidation`; these are compiled/run manually and are not included in the application JAR.
-- `HLLBenchmark.scala`, `PeakMemoryListener.scala`: repeated exact/HLL++ comparison and Spark task execution memory measurement.
-- `dashboard/`: Next.js UI and MongoDB-backed API routes for live hourly and daily sales, customers, benchmarks and pipeline metrics.
-- `docker-compose.yml`, `docker-compose.mongo.yml`, `mongo/init/01-indexes.js`: local Kafka/MongoDB setup and indexes.
-- `scripts/download-data.ps1`: downloads and extracts the workbook from the [UCI Online Retail dataset](https://archive.ics.uci.edu/dataset/352/online%2Bretail); the downloaded file is kept locally at `data/Online Retail.xlsx` and is not committed.
-- `data/Online Retail.xlsx`: local input workbook (541,909 invoice lines in the verified copy).
-
-## Prerequisites and configuration
-
-Windows PowerShell instructions below assume JDK 21, sbt 1.10.3, Scala 2.13 (managed by sbt), Apache Spark 4.2.0, Docker Desktop with Compose, and Node.js 20.9 or later. Set `JAVA_HOME`, `SPARK_HOME`, and `PATH` for Java, sbt, Spark, Docker, and Node. The workbook is distributed by UCI under CC BY 4.0; the download script stores it locally and does not add it to Git.
-
-Defaults can be overridden through environment variables:
-
-| Variable | Default | Purpose |
+| Layer | Technology | Responsibility |
 | --- | --- | --- |
-| `PRODUCER_RATE` | `100` | Producer target records per second |
-| `KAFKA_TOPIC` | `retail-transactions` | Kafka topic |
+| Data ingestion | Scala, Apache POI | Read the workbook, serialize events, and control the replay rate |
+| Messaging | Apache Kafka | Deliver transaction events to the streaming application |
+| Stream processing | Spark Structured Streaming | Validate, deduplicate, and aggregate events |
+| Storage | MongoDB | Store hourly summaries, daily analytics, and pipeline metrics |
+| Batch processing | Spark SQL | Calculate and validate daily country-level analytics |
+| Visualization | Next.js | Display stored results and pipeline metrics |
+
+### Stream processing
+
+- **Event time:** Historical invoice timestamps from the workbook, interpreted in UTC.
+- **Window size:** One-hour windows grouped by country.
+- **Watermark:** 10 minutes.
+- **Trigger:** 5 seconds by default; micro-batches are not capped at 200 rows.
+- **Customer counting:** `approx_count_distinct` with relative standard deviation (RSD) of 0.05.
+- **Persistence:** Upserts replace the current aggregate for each logical hourly key in MongoDB.
+
+The dashboard polls MongoDB-backed APIs every five seconds, follows the UTC day most recently updated by Spark, and rolls up the selected day's hourly aggregates into live daily country totals. The batch job separately persists and validates the full daily SQL results.
+
+### Sales calculations
+
+| Metric | Definition |
+| --- | --- |
+| Gross sales | Sum of `Quantity × UnitPrice` for valid positive-quantity lines |
+| Returns | Amount and count of valid negative-quantity lines with positive prices, tracked separately |
+| Purchasing customers | Estimated distinct customers from purchasing lines |
+
+Invoices beginning with `C` (case-insensitive) are excluded as cancellations. Zero quantities and invalid or nonpositive prices are rejected. Returns do not reduce gross sales or purchasing customer counts.
+
+The verified workbook contains 9,288 canceled negative-quantity lines and 1,336 other negative-quantity lines with missing or nonpositive prices. Therefore, valid priced returns totaled zero. Net sales are not reported because the dataset does not reliably link returns to their original sales.
+
+## Project structure
+
+```text
+.
+├── src/
+│   ├── main/scala/
+│   │   ├── Producer.scala
+│   │   ├── ExcelReader.scala
+│   │   ├── RetailStreaming.scala
+│   │   ├── MongoHourlySales.scala
+│   │   ├── BatchAnalytics.scala
+│   │   ├── HLLBenchmark.scala
+│   │   └── PeakMemoryListener.scala
+│   └── test/scala/
+├── dashboard/
+├── data/
+│   └── Online Retail.xlsx        # Downloaded locally; not committed
+├── mongo/init/
+│   └── 01-indexes.js
+├── scripts/
+│   └── download-data.ps1
+├── docker-compose.yml
+├── docker-compose.mongo.yml
+└── FINAL_END_TO_END_TEST_REPORT.md
+```
+
+## Prerequisites
+
+The following setup instructions target **Windows PowerShell**.
+
+| Tool | Version |
+| --- | --- |
+| Java JDK | 21 |
+| sbt | 1.10.3 |
+| Scala | 2.13 (managed by sbt) |
+| Apache Spark | 4.2.0 |
+| Docker Desktop | With Docker Compose |
+| Node.js | 20.9 or later |
+
+Set `JAVA_HOME`, `SPARK_HOME`, and `PATH` so Java, sbt, Spark, Docker, and Node.js are available.
+
+### Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PRODUCER_RATE` | `100` | Target records per second |
+| `KAFKA_TOPIC` | `retail-transactions` | Transaction topic |
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka broker |
-| `SPARK_TRIGGER_INTERVAL` | `5 seconds` | Structured Streaming trigger interval |
-| `SPARK_CHECKPOINT_DIR` | `checkpoints/mongo-hourly-sales-v3` | Recovery checkpoint; retain for the same query |
+| `SPARK_TRIGGER_INTERVAL` | `5 seconds` | Streaming trigger interval |
+| `SPARK_CHECKPOINT_DIR` | `checkpoints/mongo-hourly-sales-v3` | Streaming recovery checkpoint |
 | `SPARK_SHUFFLE_PARTITIONS` | `2` | Local Spark shuffle partitions |
-| `MONGODB_URI` | `mongodb://localhost:27017` | MongoDB endpoint |
-| `MONGODB_DB` | `retail` | Database name |
+| `MONGODB_URI` | `mongodb://localhost:27017` | MongoDB connection URI |
+| `MONGODB_DB` | `retail` | MongoDB database name |
 
-The producer's 100/s setting is a configured pacing target, not a measured guarantee. `Producer.scala` reports attempted, Kafka-acknowledged and failed records, elapsed time, achieved acknowledgment rate and remaining records every five seconds. Its separate `paced` mode replays the workbook in 5,000-record batches, waiting 30 seconds between batches by default; it eventually completes and is intended for a slower demonstration, not an endless feed.
+## Getting started
 
-## Run the system from the beginning (Windows PowerShell)
+Use four PowerShell windows, initially opened at the project root. The example uses the run ID `demo01` to isolate its Kafka topic, MongoDB database, and Spark checkpoint from earlier runs.
 
-The commands below start Kafka and MongoDB, build the Scala jobs, open the dashboard, start Spark, and replay the workbook. Use four PowerShell windows: setup/infrastructure, dashboard, Spark, and producer. Open each window at the project root; the dashboard window changes to `.\dashboard`. Each window has its own environment, so set the same run ID, topic, and database wherever shown. A unique topic, database, and checkpoint isolate this run from old offsets and saved rows.
+### 1. Prepare the project (Window 1)
 
-### 0. Check tools, get the data, and build
+Verify the installed tools, download the dataset if needed, and build the Scala application:
 
-Install/configure JDK 21, sbt 1.10.3, Apache Spark 4.2.0, Docker Desktop with Compose, and Node.js 20.9 or later. Set JAVA_HOME, SPARK_HOME, and PATH so the commands below are available. In PowerShell window 1:
-
-~~~powershell
-Set-Location .
+```powershell
 java -version
 sbt --version
 docker compose version
 node --version
 npm --version
-if (-not (Test-Path '.\data\Online Retail.xlsx')) { .\scripts\download-data.ps1 }
+
+if (-not (Test-Path '.\data\Online Retail.xlsx')) {
+    .\scripts\download-data.ps1
+}
+
 Test-Path '.\data\Online Retail.xlsx'
 Test-Path "$env:SPARK_HOME\bin\spark-submit.cmd"
+
 sbt package
-$jar = '.\target\scala-2.13\ecommerce-sales-analysis_2.13-0.1.0-SNAPSHOT.jar'
-~~~
+```
 
-The last two Test-Path checks should return True. The workbook contains 541,909 source rows. A full replay takes about 95 minutes at the default 100 records/second target; the 5,000-row demo below is quicker and still shows live updates.
+Both `Test-Path` commands should return `True`. The download script keeps the workbook locally under `data/`.
 
-### 1. Start Kafka and MongoDB; create an isolated run
+### 2. Start Kafka and MongoDB (Window 1)
 
-In window 1, start the containers and define a run ID. Use demo01 for the commands in this guide. For another independent replay, use a new ID everywhere, such as demo02.
-
-~~~powershell
+```powershell
 docker compose -f .\docker-compose.yml -f .\docker-compose.mongo.yml up -d
 docker compose -f .\docker-compose.yml -f .\docker-compose.mongo.yml ps
+```
+
+Wait until both services are healthy.
+
+**Run configuration:** Copy the following block into Window 1 now, and into Windows 3 and 4 before starting Spark and the producer. Use the same run ID in every window.
+
+```powershell
 $runId = 'demo01'
+
 $env:KAFKA_TOPIC = "retail-transactions-$runId"
+$env:KAFKA_BOOTSTRAP_SERVERS = 'localhost:9092'
+$env:MONGODB_URI = 'mongodb://localhost:27017'
 $env:MONGODB_DB = "retail_$runId"
+
 $projectPath = (Get-Location).Path.Replace('\', '/')
 $env:SPARK_CHECKPOINT_DIR = "file:///$projectPath/checkpoints/$runId"
-~~~
 
-Create the run's Kafka topic and MongoDB indexes:
+$jar = '.\target\scala-2.13\ecommerce-sales-analysis_2.13-0.1.0-SNAPSHOT.jar'
+```
 
-~~~powershell
+Create the isolated topic:
+
+```powershell
 docker compose -f .\docker-compose.yml -f .\docker-compose.mongo.yml exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic $env:KAFKA_TOPIC --partitions 1 --replication-factor 1
+```
+
+Create the MongoDB indexes:
+
+```powershell
 docker compose -f .\docker-compose.yml -f .\docker-compose.mongo.yml exec -T mongodb mongosh --quiet --eval 'const d = db.getSiblingDB("retail_demo01"); d.hourly_sales.createIndex({ WindowStart: 1, WindowEnd: 1, Country: 1 }, { unique: true, name: "uniq_window_country" }); d.daily_analytics.createIndex({ Country: 1, Date: 1 }, { unique: true, name: "uniq_country_date" }); d.hll_benchmark.createIndex({ Dataset: 1 }, { unique: true, name: "uniq_dataset" }); d.pipeline_metrics.createIndex({ component: 1 }, { unique: true, name: "uniq_metrics_component" });'
-~~~
+```
 
-Wait until Kafka and MongoDB are healthy in the ps output before creating the topic and indexes. The database name in the mongosh command must match MONGODB_DB. If you choose a different run ID, replace retail_demo01 in that command with the matching database name. These steps keep existing Docker volumes and data intact while creating a clean namespace for this run.
+If using a different run ID, replace `retail_demo01` in the index command with the corresponding database name.
 
-### 2. Start the dashboard
+### 3. Launch the dashboard (Window 2)
 
-In PowerShell window 2:
-
-~~~powershell
+```powershell
 Set-Location .\dashboard
-if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
+
+if (-not (Test-Path .env.local)) {
+    Copy-Item .env.example .env.local
+}
+
 notepad .env.local
-~~~
+```
 
-Keep MONGODB_URI=mongodb://localhost:27017 and set the database to the same value used above:
+Configure the dashboard to use the same MongoDB database:
 
-~~~text
+```dotenv
 MONGODB_URI=mongodb://localhost:27017
 MONGODB_DB=retail_demo01
-~~~
+```
 
-Save .env.local, then run:
+Save the file, then run:
 
-~~~powershell
+```powershell
 npm ci
 npm run dev
-~~~
+```
 
-Open http://localhost:3000 and leave this window running. If Next.js was already running before you changed .env.local, stop it with Ctrl+C and restart it to load the new setting.
+Open **http://localhost:3000** and leave this window running. Restart Next.js after changing `.env.local`.
 
-### 3. Start Spark before sending events
+### 4. Start the streaming application (Window 3)
 
-In PowerShell window 3, from the repository root, set the same run values and start Spark:
+From the project root, paste the **Run configuration** block from Step 2, then run:
 
-~~~powershell
-Set-Location .
-$runId = 'demo01'
-$env:KAFKA_TOPIC = "retail-transactions-$runId"
-$env:KAFKA_BOOTSTRAP_SERVERS = 'localhost:9092'
-$env:MONGODB_URI = 'mongodb://localhost:27017'
-$env:MONGODB_DB = "retail_$runId"
-$projectPath = (Get-Location).Path.Replace('\', '/')
-$env:SPARK_CHECKPOINT_DIR = "file:///$projectPath/checkpoints/$runId"
-$jar = '.\target\scala-2.13\ecommerce-sales-analysis_2.13-0.1.0-SNAPSHOT.jar'
-& "$env:SPARK_HOME\bin\spark-submit.cmd" --class MongoHourlySales --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0,org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.0' $jar stream
-~~~
+```powershell
+& "$env:SPARK_HOME\bin\spark-submit.cmd" `
+    --class MongoHourlySales `
+    --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0,org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.0' `
+    $jar stream
+```
 
-Leave Spark running. It reads the Kafka topic on a five-second trigger and upserts hourly aggregates into MongoDB. Its console should show Spark Progress after the stream starts.
+Wait for Spark to start and leave the process running before beginning the replay.
 
-### 4. Start the producer and watch live data
+### 5. Start the producer (Window 4)
 
-In PowerShell window 4, set the same topic and database. This example sends 5,000 rows at 100 rows/second:
+From the project root, paste the **Run configuration** block from Step 2.
 
-~~~powershell
-Set-Location .
-$runId = 'demo01'
-$env:KAFKA_TOPIC = "retail-transactions-$runId"
-$env:KAFKA_BOOTSTRAP_SERVERS = 'localhost:9092'
-$env:MONGODB_URI = 'mongodb://localhost:27017'
-$env:MONGODB_DB = "retail_$runId"
-$jar = '.\target\scala-2.13\ecommerce-sales-analysis_2.13-0.1.0-SNAPSHOT.jar'
-& "$env:SPARK_HOME\bin\spark-submit.cmd" --class Producer --packages 'org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0,org.mongodb:mongodb-driver-sync:5.1.4' $jar 100 5000
-~~~
+**Quick demonstration:** Replay 5,000 rows at a target rate of 100 records per second.
 
-While rows arrive, the producer reports progress, Spark consumes them, and the dashboard polls MongoDB every five seconds. The charts follow the UTC day most recently updated by Spark; displayed hours are the historical invoice times from the workbook. To replay all 541,909 rows instead, run the same command without 100 5000 (just $jar); the verified full run took about 95 minutes.
+```powershell
+& "$env:SPARK_HOME\bin\spark-submit.cmd" `
+    --class Producer `
+    --packages 'org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0,org.mongodb:mongodb-driver-sync:5.1.4' `
+    $jar 100 5000
+```
 
-For a complete run, wait until the producer finishes and Spark catches up. The producer's acknowledged count should equal the rows sent; Spark's total input rows should match that count for this newly created topic/checkpoint, and Kafka backlog should reach zero. Zero backlog means Spark reached the topic's current end offset. It does not, by itself, prove that an old or reused topic/checkpoint contained the entire source file.
+**Full replay:** For an independent full-run evaluation, use the same command without the final `100 5000` arguments, preferably with a new run ID. The verified full replay took approximately 95 minutes.
 
-The dashboard marks Spark stale when it has not received a telemetry update for more than 30 seconds. Once input is idle, the last count can remain visible while that freshness label changes; it does not reset the count. Hourly results remain stored in MongoDB.
+During the replay:
 
-### Optional batch analytics after the full replay
+- The producer reports attempted, Kafka-acknowledged, and failed records, along with elapsed time, achieved acknowledgment rate, and remaining records every five seconds.
+- Spark consumes events and updates the MongoDB hourly summaries.
+- The dashboard refreshes every five seconds.
 
-After all rows are processed, these optional jobs write daily analytics and run the HLL++ benchmark. Set the same database in this PowerShell window:
+The configured 100 records/s is a pacing target, not a guaranteed achieved rate. The producer also supports a separate `paced` demonstration mode that sends 5,000-record batches with a 30-second pause by default; it stops after replaying the workbook.
 
-~~~powershell
-Set-Location .
-$runId = 'demo01'
-$env:MONGODB_URI = 'mongodb://localhost:27017'
-$env:MONGODB_DB = "retail_$runId"
-$jar = '.\target\scala-2.13\ecommerce-sales-analysis_2.13-0.1.0-SNAPSHOT.jar'
-& "$env:SPARK_HOME\bin\spark-submit.cmd" --class BatchAnalytics --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0' $jar
-& "$env:SPARK_HOME\bin\spark-submit.cmd" --class HLLBenchmark --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0,org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0' $jar
-~~~
+**Expected completion:** The acknowledged count should match the number of rows sent, Spark's total input rows should match that count for a fresh topic/checkpoint, and Kafka backlog should reach zero. Zero backlog alone does not establish that an old or reused topic contains the entire workbook.
 
-Run persisted daily-results validation from the repository root with `sbt "Test / runMain BatchAnalyticsValidation"`. It reads `MONGODB_URI` and `MONGODB_DB` and does not write to MongoDB.
+> Dashboard hours represent historical invoice event times, not the computer's current clock hour. Spark telemetry is marked stale after 30 seconds without a new update; the last count and stored aggregates remain available.
 
-### Stop and run again
+### 6. Run batch analytics and the HLL++ benchmark
 
-Press Ctrl+C in the producer, Spark, and dashboard windows. Stop containers with:
+For full project evaluation, wait until ingestion completes and Spark catches up. Open PowerShell at the project root and paste the same **Run configuration** block.
 
-~~~powershell
-docker compose -f .\docker-compose.yml -f .\docker-compose.mongo.yml down
-~~~
+```powershell
+& "$env:SPARK_HOME\bin\spark-submit.cmd" `
+    --class BatchAnalytics `
+    --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0' `
+    $jar
 
-This preserves Kafka and MongoDB volumes. To start a new independent replay without deleting saved data, choose a new run ID and repeat the topic creation, MongoDB index, dashboard database, and checkpoint setup with that ID in every window. To resume the same interrupted stream, keep its checkpoint and topic. Never run two Spark processes against the same checkpoint. Avoid docker compose down -v unless you intentionally want to delete all persisted Kafka and MongoDB data.
+& "$env:SPARK_HOME\bin\spark-submit.cmd" `
+    --class HLLBenchmark `
+    --packages 'org.mongodb.spark:mongo-spark-connector_2.13:11.1.0,org.apache.poi:poi-ooxml:6.0.0,org.apache.kafka:kafka-clients:4.4.0' `
+    $jar
+```
 
-## Tests
+Validate the persisted daily analytics without writing to MongoDB:
 
-Build the application with `sbt package`. Standalone Scala checks are under `src/test/scala`, so they are excluded from the application JAR. Compile and run them from the repository root:
+```powershell
+sbt "Test / runMain BatchAnalyticsValidation"
+```
+
+## Testing
+
+The standalone Scala tests are compiled and executed separately; they are not included in the application JAR.
+
+From the project root, run:
 
 ```powershell
 sbt "Test / compile"
-$classes = @('ProducerJsonTest','ExcelReaderTest','RetailCleaningTest','RetailEventTimeTest','RetailWindowAggregationTest','RetailRecoveryTest','BatchAnalyticsValidation')
+
+$classes = @(
+    'ProducerJsonTest',
+    'ExcelReaderTest',
+    'RetailCleaningTest',
+    'RetailEventTimeTest',
+    'RetailWindowAggregationTest',
+    'RetailRecoveryTest',
+    'BatchAnalyticsValidation'
+)
+
 foreach ($class in $classes) {
-  sbt "Test / runMain $class"
-  if ($LASTEXITCODE -ne 0) { throw "$class failed" }
+    sbt "Test / runMain $class"
+    if ($LASTEXITCODE -ne 0) {
+        throw "$class failed"
+    }
 }
 ```
 
-`ExcelReaderTest` needs the local workbook. `BatchAnalyticsValidation` needs MongoDB reachable at the configured URI/database. The other checks use local Spark sessions, temporary files, or serialization only.
+`ExcelReaderTest` requires the local workbook. `BatchAnalyticsValidation` requires MongoDB and the populated daily analytics in the configured database.
 
-From `dashboard/`, run `npm test`, `npm run lint`, and `npm run build`.
+Run dashboard checks from the `dashboard/` directory:
 
-## Verified results and limitations
+```powershell
+npm test
+npm run lint
+npm run build
+```
 
-The recorded full run used the actual 541,909-row workbook in an isolated topic/database/checkpoint: 541,909 attempted and acknowledged, zero producer delivery failures, 5,688.207 seconds overall, 95.27 acknowledged records/s (4.73% below target). Spark consumed through offset 541,909, drained backlog to zero, and stored 4,566 hourly summaries. Independent workbook aggregation matched every hourly key and sales/count totals. `BatchAnalytics` stored 1,554 daily rows; validation checked 38 countries and 1,554 country/date combinations with zero mismatch, missing, duplicate or absolute sales difference.
+## Recorded validation results
 
-Across 157 active full-run progress samples, Spark averaged 254.53 processed rows/s (range 108.58–357.78); 30 samples were below 200/s. Average execution duration was 1,996 ms (1,350–4,089 ms), with observed backlog 130–358 and final backlog zero. This shows the stream kept up with the actual ~95.5/s producer in that run; it does not establish that 200/s was sustained in every batch or in a separate capacity test. Container/JVM resource profiling was unavailable.
+The following results are from the recorded full-workbook run using an isolated Kafka topic, MongoDB database, and Spark checkpoint.
 
-The full-input HLL++ benchmark (530,104 cleaned lines) measured exact count mean 268.58 ms and 17.25 MB task execution memory versus HLL++ mean 250.75 ms and 8.25 MB; mean relative error was 0.2326%. Memory is Spark task execution peak, not JVM/process peak. The runtime difference is small and within run-to-run variation; the memory reduction is clearer.
+### End-to-end validation
 
-Kafka outage accounting and Mongo write failure/recovery were tested on isolated resources. The old-event replay test was beyond the 10-minute watermark and therefore does not prove unlimited replay deduplication. Windows also showed that starting two stream processes on one checkpoint can collide; ensure the prior Java child process has exited before restart. Local Compose uses a single PLAINTEXT broker and unauthenticated MongoDB; this setup is for coursework, not production deployment.
+| Metric | Recorded result |
+| --- | ---: |
+| Source invoice lines | 541,909 |
+| Kafka-acknowledged events | 541,909 |
+| Producer delivery failures | 0 |
+| Full replay duration | 5,688.207 seconds (~95 minutes) |
+| Achieved acknowledgment rate | 95.27 records/s |
+| Final Kafka backlog | 0 |
+| Stored hourly summaries | 4,566 |
+| Stored daily country summaries | 1,554 |
+| Countries validated | 38 |
+| Daily validation mismatches, missing rows, or duplicates | 0 |
+| Absolute daily sales difference | 0 |
 
-See [the consolidated final validation report](FINAL_END_TO_END_TEST_REPORT.md) for detailed commands, benchmark sizes, reliability scenarios, and status.
+Independent aggregation of the workbook matched every hourly key and the sales/count totals. Spark consumed through offset 541,909. The producer's achieved rate was 4.73% below its configured target.
+
+### Spark streaming performance
+
+| Metric | Recorded result |
+| --- | ---: |
+| Active progress samples | 157 |
+| Mean processing rate | 254.53 rows/s |
+| Observed processing-rate range | 108.58–357.78 rows/s |
+| Samples below 200 rows/s | 30 |
+| Mean execution duration | 1,996 ms |
+| Execution-duration range | 1,350–4,089 ms |
+| Observed active backlog | 130–358 |
+| Final backlog | 0 |
+
+The observed stream kept up with the actual producer rate. These results do not establish sustained processing above 200 rows/s in every batch or independently tested throughput capacity.
+
+### HyperLogLog++ benchmark
+
+The full-input benchmark used **530,104 cleaned lines**.
+
+| Metric | Exact distinct count | HLL++ |
+| --- | ---: | ---: |
+| Mean runtime | 268.58 ms | 250.75 ms |
+| Mean Spark task execution peak memory | 17.25 MB | 8.25 MB |
+| Mean relative estimation error | — | 0.2326% |
+
+HLL++ used approximately **52.2% less measured task execution memory** in this benchmark. The runtime difference was small and within run-to-run variation. The memory metric represents Spark task execution peak memory, not total JVM or process memory.
+
+See the [full end-to-end validation report](FINAL_END_TO_END_TEST_REPORT.md) for detailed commands, benchmark sizes, and reliability scenarios.
+
+## Recovery and limitations
+
+- Event IDs are deterministic workbook row IDs. Spark deduplication is bounded by retained watermark state; replaying with a new checkpoint or outside that state may not suppress duplicate events.
+- Kafka producer idempotence covers producer-session retries. MongoDB uses logical-key upserts. The pipeline does not claim end-to-end exactly-once delivery.
+- Kafka outage accounting and MongoDB write failure/recovery were tested using isolated resources. The older-event replay test was beyond the 10-minute watermark and does not demonstrate unlimited deduplication.
+- Container/JVM resource profiling was unavailable.
+- The local Docker Compose environment uses a single PLAINTEXT Kafka broker and unauthenticated MongoDB. It is intended for coursework and local demonstration, not production deployment.
+
+### Stop or restart the system
+
+Press `Ctrl+C` in the producer, Spark, and dashboard windows, then stop the containers:
+
+```powershell
+docker compose -f .\docker-compose.yml -f .\docker-compose.mongo.yml down
+```
+
+Docker volumes are preserved.
+
+- **Independent replay:** Choose a new run ID, create its topic and indexes, update the dashboard database, and use a new checkpoint.
+- **Resume a stream:** Retain its original Kafka topic and checkpoint.
+- **Avoid checkpoint conflicts:** Never run two Spark processes against the same checkpoint; ensure the previous Java child process has exited before restarting.
+- **Data deletion:** Do not use `docker compose down -v` unless all persisted Kafka and MongoDB data should be removed.
+
+## Dataset attribution
+
+*Online Retail* — UCI Machine Learning Repository.  
+[Dataset page](https://archive.ics.uci.edu/dataset/352/online%2Bretail) · CC BY 4.0
+
+The dataset workbook is downloaded locally by the project script and is not included in the repository.
+
+---
+
+**Team T18 — Big Data Engineering**
